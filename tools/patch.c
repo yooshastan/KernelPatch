@@ -16,6 +16,7 @@
 #include <stddef.h>
 
 #include "kallsym.h"
+#include "btf_reserve_abi.h"
 #include "bootimg.h"
 #include "patch.h"
 #include "kallsym.h"
@@ -609,6 +610,29 @@ static int patch_update_x86(const char *kimg_path, const char *kpimg_path, const
     return rc;
 }
 
+/* This is a read-only selection result, not permission to generate a boot image. */
+static enum kp_btf_reserve_abi inspect_reservation_abi(kallsym_t *info, char *img, int len)
+{
+    size_t start = 0, bytes = 0;
+    if (info->is_be || find_btf_blob(img, len, &start, &bytes))
+        return KP_BTF_UNKNOWN;
+    enum kp_btf_reserve_abi abi = kp_btf_reserve((const unsigned char *)img + start, bytes);
+    const char *name = abi == KP_BTF_LEGACY ? "memblock_reserve" :
+                       abi == KP_BTF_MODERN ? "__memblock_reserve" : NULL;
+    if (!name) return KP_BTF_UNKNOWN;
+    int off = get_symbol_offset(info, img, (char *)name);
+    if (off <= 0 || off % 4 || off > len - 4) return KP_BTF_UNKNOWN;
+    return abi;
+}
+
+static void log_reservation_abi(kallsym_t *info, char *img, int len)
+{
+    enum kp_btf_reserve_abi abi = inspect_reservation_abi(info, img, len);
+    tools_logi("native reservation ABI (inspection only): %s\n",
+               abi == KP_BTF_LEGACY ? "legacy" :
+               abi == KP_BTF_MODERN ? "modern" : "unverified");
+}
+
 int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path, const char *superkey,
                          bool root_key, const char **additional, extra_config_t *extra_configs,
                          int extra_config_num, char **out_kimg, int *out_kimg_len)
@@ -659,6 +683,7 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     /* The new symbol format is validated for offline inspection only until
      * ARM64 runtime/relocation compatibility has been qualified. */
     if (kallsym.has_place_relative) {
+        log_reservation_abi(&kallsym, kallsym_kimg, pimg.ori_kimg_len);
         tools_loge_exit("place-relative kallsyms: dump-only experimental support; patching disabled\n");
     }
 
@@ -1147,6 +1172,7 @@ int dump_kallsym(const char *kimg_path)
         fprintf(stdout, "analyze_kallsym_info error\n");
         return -1;
     }
+    log_reservation_abi(&kallsym, kernel_file.kimg, kernel_file.kimg_len);
     dump_all_symbols(&kallsym, kernel_file.kimg);
     set_log_enable(false);
     free_kernel_file(&kernel_file);
