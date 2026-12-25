@@ -4,10 +4,10 @@
  */
 
 #include "setup.h"
+#include "memblock_abi.h"
 #define NUMA_NO_NODE (-1)
 
 typedef uint64_t phys_addr_t;
-typedef int (*memblock_reserve_f)(phys_addr_t base, phys_addr_t size);
 typedef phys_addr_t (*memblock_phys_alloc_try_nid_f)(phys_addr_t size, phys_addr_t align, int nid);
 typedef void *(*memblock_virt_alloc_try_nid_f)(phys_addr_t size, phys_addr_t align, phys_addr_t min_addr,
                                                phys_addr_t max_addr, int nid);
@@ -493,7 +493,9 @@ void __noinline _paging_init()
     uint64_t all_size = data->start_size + align_extra_size + data->alloc_size;
 
     // reserve old start
-    ((memblock_reserve_f)data->map_symbol.memblock_reserve_relo)(old_start_pa, reserve_size);
+    kp_reserve_dispatch(data->map_symbol.memblock_virt_alloc_type,
+                        (uintptr_t)data->map_symbol.memblock_reserve_relo,
+                        old_start_pa, reserve_size);
     // alloc
     uint64_t start_pa = map_phys_alloc(data, all_size, page_size);
     // mark all size nomap
