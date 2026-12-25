@@ -47,7 +47,7 @@ void print_usage(char **argv)
         "                                   patched and the boot image is repacked automatically in one step.\n"
         "  -u, --unpatch                    Unpatch patched kernel image(-i).\n"
         "  -r, --reset-skey                 Reset superkey of patched image(-i).\n"
-        "  -d, --dump                       Dump kallsyms infomations of kernel image(-i).\n"
+        "  -d, --dump                       Dump kernel symbols (-i); optionally inspect runtime pairing (-k).\n"
         "  -f, --flag                       Dump ikconfig infomations of kernel image(-i).\n"
         "  -l, --list                       Print all patch informations of kernel image if (-i) specified.\n"
         "                                   Print extra item informations if (-M) specified.\n"
@@ -743,7 +743,7 @@ int main(int argc, char *argv[])
             }
         }
     } else if (cmd == 'd') {
-        ret = dump_kallsym(kimg_path);
+        ret = dump_kallsym(kimg_path, kpimg_path);
     } else if (cmd == 'f') {
         ret = dump_ikconfig(kimg_path);
     } else if (cmd == 'u') {
