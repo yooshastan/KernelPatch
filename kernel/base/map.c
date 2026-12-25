@@ -143,7 +143,8 @@ static __noinline void mem_proc(map_data_t *data)
          * The address is relocated by the same offset mechanism as before,
          * but must never be called as an allocator in this mode. */
         uint64_t addr = data->map_symbol.memblock_virt_alloc_relo;
-        if (!addr || !kp_direct_map_offset39(va1_bits, page_shift,
+        if (data->map_symbol.memblock_phys_alloc_type != MAP_SYM_MEMBLOCK_PHYS_ALLOC_TRY_NID ||
+            !addr || !kp_direct_map_offset39(va1_bits, page_shift,
                                              *(const uint64_t *)addr,
                                              &data->linear_voffset))
             __builtin_trap();
@@ -190,7 +191,7 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
 
         /* In the experimental path a lookup must never create a mapping,
          * and a new page must not overwrite an existing leaf or block. */
-        if (strict && ((!pa && !(pxd_desc & 3)) ||
+        if (strict && (((pxd_desc & 3) == 2) || (!pa && !(pxd_desc & 3)) ||
                        (pa && ((pxd_desc & 3) == 1 || (lv == 3 && (pxd_desc & 3))))))
             __builtin_trap();
         if ((pxd_desc & 0b11) == 0b11) { // table
@@ -203,7 +204,7 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
         } else { // invalid, alloc
             if (lv != 3) {
                 pxd_pa = map_phys_alloc(data, page_size, page_size);
-                if (strict && (!pxd_pa || (pxd_pa & (page_size - 1)))) __builtin_trap();
+                if (strict && (!pxd_pa || (pxd_pa & (page_size - 1)) || pxd_pa >= (1ull << 48))) __builtin_trap();
                 alloc_flag = 1;
                 pxd_desc = pxd_pa | 0x3;
             } else {
