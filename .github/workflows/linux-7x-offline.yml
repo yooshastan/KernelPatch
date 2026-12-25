@@ -75,4 +75,6 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: linux-7x-kptools-diagnostic
-          path: tools/build/kptools
+          path: |
+            tools/build/kptools
+            kernel/kpimg.elf
