@@ -19,7 +19,7 @@ setup_header_t header __section(.setup.header) = { .magic = KP_MAGIC,
                                                    .kp_version.patch = PATCH,
                                                    .config_flags = CONFIG_FLAG_MEMBLOCK_RESERVE_ABI
 #ifdef ANDROID
-                                                                   | CONFIG_ANDROID
+                                                                   | CONFIG_ANDROID | CONFIG_FLAG_AXION29_MAP
 #endif
 #ifdef DEBUG
                                                                    | CONFIG_DEBUG
