@@ -27,6 +27,9 @@
 #define CONFIG_DEBUG (1 << 0)
 #define CONFIG_ANDROID (1 << 1)
 #define CONFIG_FLAG_X86_64 (1 << 2)
+/* Runtime can dispatch both legacy and modern memblock reservation ABIs.
+ * Capability advertisement alone does not authorize patching a new kernel. */
+#define CONFIG_FLAG_MEMBLOCK_RESERVE_ABI (1 << 3)
 
 #define KP_X86_ENTRY_OFFSET 0x600
 
