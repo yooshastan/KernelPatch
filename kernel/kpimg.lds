@@ -47,6 +47,7 @@ SECTIONS
 
         base/start.o(.start.text)
         base/start.o(.text)
+        base/map1.o(.kp.return.text)
         
         base/hook.o(.transit0.text);
         _transit0_end = .;
