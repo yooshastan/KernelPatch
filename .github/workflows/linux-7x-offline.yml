@@ -22,8 +22,14 @@ jobs:
           cmake --build tools/build --parallel 2
       - name: Run independent validator regression tests
         run: python3 -m unittest discover -s tools -p test_diagnose_place_relative.py -v
+      - name: Test BTF ABI classification
+        run: python3 -m unittest discover -s tools -p test_audit_memblock_abi.py -v
+      - name: Test reservation adapters with mock callbacks
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tools/test_memblock_abi.c -o /tmp/test_memblock_abi
+          /tmp/test_memblock_abi
       - name: Upload offline inspection tool
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: linux-7x-kptools-diagnostic
           path: tools/build/kptools
