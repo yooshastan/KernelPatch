@@ -27,6 +27,10 @@ jobs:
         run: python3 -m unittest discover -s tools -p test_diagnose_place_relative.py -v
       - name: Test BTF ABI classification
         run: python3 -m unittest discover -s tools -p test_audit_memblock_abi.py -v
+      - name: Test native BTF reservation ABI detection
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tools/test_btf_reserve_abi.c -o /tmp/test_btf_reserve_abi
+          /tmp/test_btf_reserve_abi
       - name: Test read-only runtime compatibility preflight
         run: python3 -m unittest discover -s tools -p test_preflight_runtime_abi.py -v
       - name: Test reservation adapters with mock callbacks
