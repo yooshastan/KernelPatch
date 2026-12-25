@@ -16,7 +16,7 @@ jobs:
         with:
           submodules: recursive
       - name: Install compiler dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake zlib1g-dev curl xz-utils
       - name: Generate shared headers (upstream build procedure)
         run: TARGET_COMPILE=placeholder make -C kernel hdr
       - name: Build native host tools
@@ -31,14 +31,20 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror tools/test_memblock_abi.c -o /tmp/test_memblock_abi
           /tmp/test_memblock_abi
+      - name: Install upstream bare-metal ARM GNU toolchain
+        run: |
+          ARCHIVE=arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/$ARCHIVE" "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/$ARCHIVE"
+          tar -xJf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin" >> "$GITHUB_PATH"
       - name: Compile ARM64 early-boot mapping object (no boot artifact)
         run: |
-          make -C kernel TARGET_COMPILE=aarch64-linux-gnu- ANDROID=1 base/map.o
-          aarch64-linux-gnu-readelf -h kernel/base/map.o
+          make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 base/map.o
+          aarch64-none-elf-readelf -h kernel/base/map.o
       - name: Link ARM64 Android runtime (linker layout checks, no payload publication)
         run: |
-          make -C kernel TARGET_COMPILE=aarch64-linux-gnu- ANDROID=1 -j2 kpimg.elf
-          aarch64-linux-gnu-size -A kernel/kpimg.elf
+          make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 -j2 kpimg.elf
+          aarch64-none-elf-size -A kernel/kpimg.elf
       - name: Upload offline inspection tool
         uses: actions/upload-artifact@v6
         with:
