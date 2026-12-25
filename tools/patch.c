@@ -654,6 +654,11 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
         tools_loge_exit("analyze_kallsym_info error\n");
     }
+    /* The new symbol format is validated for offline inspection only until
+     * ARM64 runtime/relocation compatibility has been qualified. */
+    if (kallsym.has_place_relative) {
+        tools_loge_exit("place-relative kallsyms: dump-only experimental support; patching disabled\n");
+    }
 
     // locate the kernel's own IKCONFIG gzip blob; runtime puff-inflates it
     size_t kcfg_start = 0, kcfg_bytes = 0;
