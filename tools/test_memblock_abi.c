@@ -34,5 +34,14 @@ int main(void)
     assert(kp_reserve_modern(modern, base, size) == -22);
     assert(last_base == base && last_size == size);
     assert(last_nid == -1 && last_flags == 0);
+    last_nid = 42;
+    last_flags = 42;
+    assert(kp_reserve_dispatch(2, (uintptr_t)legacy, base, size) == -12);
+    assert(last_base == base && last_size == size);
+    assert(last_nid == 42 && last_flags == 42);
+    assert(kp_reserve_dispatch(2 | KP_MAP_RESERVE_ABI_MODERN,
+                               (uintptr_t)modern, base, size) == -22);
+    assert(last_base == base && last_size == size);
+    assert(last_nid == -1 && last_flags == 0);
     return 0;
 }
