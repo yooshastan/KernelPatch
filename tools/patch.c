@@ -264,6 +264,8 @@ void print_preset_info(preset_t *preset)
     fprintf(stdout, "compile_time=%s\n", header->compile_time);
     fprintf(stdout, "config=%s,%s\n", is_android ? "android" : "linux", is_debug ? "debug" : "release");
     fprintf(stdout, "arch=%s\n", is_x86_64 ? "x86_64" : "arm64");
+    fprintf(stdout, "memblock_reserve_abi=%s\n",
+            !is_x86_64 && (header->config_flags & CONFIG_FLAG_MEMBLOCK_RESERVE_ABI) ? "dual" : "legacy");
     fprintf(stdout, "superkey=%.*s\n", SUPER_KEY_LEN,
             show_secrets ? (const char *)setup->superkey : "<redacted>");
 
