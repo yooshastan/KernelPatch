@@ -30,6 +30,8 @@ static inline int kp_reserve_modern(kp_reserve_modern_fn fn, uint64_t base, uint
  * runtime/preset capability and the exact BTF prototype are validated.
  */
 #define KP_MAP_RESERVE_ABI_MODERN (1ull << 32)
+/* In this mode memblock_virt_alloc_relo denotes a data symbol, not a function. */
+#define KP_MAP_LINEAR_FROM_MEMSTART (1ull << 33)
 
 static inline int kp_reserve_dispatch(uint64_t map_flags, uintptr_t address,
                                       uint64_t base, uint64_t size)
