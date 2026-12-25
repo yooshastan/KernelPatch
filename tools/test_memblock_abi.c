@@ -43,5 +43,16 @@ int main(void)
                                (uintptr_t)modern, base, size) == -22);
     assert(last_base == base && last_size == size);
     assert(last_nid == -1 && last_flags == 0);
+    uint64_t offset = 0;
+    assert(kp_direct_map_offset39(39, 12, 0x80000000ull, &offset));
+    assert(offset + 0x80000000ull == 0xffffff8000000000ull);
+    assert(offset + 0x80200000ull == 0xffffff8000200000ull);
+    assert(kp_direct_map_offset39(39, 12, 0x880000000ull, &offset));
+    assert(offset + 0x880000000ull == 0xffffff8000000000ull);
+    assert(!kp_direct_map_offset39(48, 12, 0x80000000ull, &offset));
+    assert(!kp_direct_map_offset39(39, 14, 0x80000000ull, &offset));
+    assert(!kp_direct_map_offset39(39, 12, 0x80001000ull, &offset));
+    assert(!kp_direct_map_offset39(39, 12, 1ull << 48, &offset));
+    assert(!kp_direct_map_offset39(39, 12, 0x80000000ull, 0));
     return 0;
 }
