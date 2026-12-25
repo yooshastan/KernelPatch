@@ -136,6 +136,11 @@ x86/setup.x86.o: ../version
 %.o: %.c
 	${CC} $(CFLAGS) $(INCLUDE) -c -O2 -o $@ $<
 
+# This early-boot section is copied into a fixed 4 KiB map region.
+# The assembly return context is independent of compiler frame layout.
+base/map.o: base/map.c base/memblock_abi.h
+	${CC} $(CFLAGS) $(INCLUDE) -c -Os -o $@ $<
+
 base/sha256.o: base/sha256.c
 	${CC} $(CFLAGS) $(INCLUDE) -c -O0 -o $@ $<
 
