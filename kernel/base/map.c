@@ -137,7 +137,17 @@ static __noinline void mem_proc(map_data_t *data)
     data->page_shift = page_shift;
 
     // linear
-    if (data->map_symbol.memblock_virt_alloc_relo) {
+    if (data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART) {
+        /* This flag has no host-side producer yet. The payload must be
+         * paired with a verified initialized memstart_addr data symbol.
+         * The address is relocated by the same offset mechanism as before,
+         * but must never be called as an allocator in this mode. */
+        uint64_t addr = data->map_symbol.memblock_virt_alloc_relo;
+        if (!addr || !kp_direct_map_offset39(va1_bits, page_shift,
+                                             *(const uint64_t *)addr,
+                                             &data->linear_voffset))
+            __builtin_trap();
+    } else if (data->map_symbol.memblock_virt_alloc_relo) {
         uint64_t detect_phys = map_phys_alloc(data, 0, 0x10);
         uint64_t detect_virt = (uint64_t)((memblock_virt_alloc_try_nid_f)data->map_symbol.memblock_virt_alloc_relo)(
             0, 0x10, detect_phys, detect_phys, NUMA_NO_NODE);
@@ -542,7 +552,7 @@ void __noinline _paging_init()
         // re-prep on the post-paging_init tables (TTBR1 may have changed)
         have_scratch = scratch_prep(data, &sc) == 0;
     }
-    if (have_scratch) {
+    if (have_scratch && !(data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART)) {
         // the linear map only exists from here on (paging_init created it);
         // re-derive linear_voffset from the real page tables if possible
         scratch_activate(data, &sc);
