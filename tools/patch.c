@@ -17,6 +17,7 @@
 
 #include "kallsym.h"
 #include "btf_reserve_abi.h"
+#include "../kernel/base/memblock_abi.h"
 #include "bootimg.h"
 #include "patch.h"
 #include "kallsym.h"
@@ -633,6 +634,67 @@ static void log_reservation_abi(kallsym_t *info, char *img, int len)
                abi == KP_BTF_MODERN ? "modern" : "unverified");
 }
 
+/* Exact-image development gate, never a generic Linux 7.x opt-in.
+ * The known firmware was independently decoded, disassembled and BTF-checked.
+ * A matching image/runtime still needs a real-device boot test. */
+static bool axion29_verified_target(kallsym_t *info, char *img, int len)
+{
+    static const BYTE expected[32] = {
+        0xb8,0x22,0x1c,0x2f,0xa4,0xfc,0x66,0x3c,
+        0x36,0x15,0x67,0xad,0xfa,0xc5,0xa3,0x9e,
+        0xf7,0x42,0x79,0x5d,0x7c,0xea,0x4c,0xd5,
+        0xcd,0x6e,0xeb,0xfd,0x86,0x12,0x03,0x55
+    };
+    if (len != 45033984 || !info->has_place_relative || info->is_be ||
+        is_be() || info->version.major != 7 || info->version.minor != 4 ||
+        info->version.patch != 0) return false;
+    SHA256_CTX ctx;
+    BYTE hash[32];
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const BYTE *)img, len);
+    sha256_final(&ctx, hash);
+    if (memcmp(hash, expected, sizeof(hash)) ||
+        inspect_reservation_abi(info, img, len) != KP_BTF_MODERN) return false;
+    static const struct { const char *name; int offset; } symbols[] = {
+        {"__memblock_reserve", 0x00498884},
+        {"memblock_phys_free", 0x004986ec},
+        {"memblock_mark_nomap", 0x00498c6c},
+        {"memblock_phys_alloc_try_nid", 0x023c85d4},
+        {"memstart_addr", 0x01b93a88},
+        {"paging_init", 0x023ac638},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(symbols); ++i)
+        if (get_symbol_offset(info, img, (char *)symbols[i].name) != symbols[i].offset)
+            return false;
+    uint64_t memstart;
+    memcpy(&memstart, img + 0x01b93a88, sizeof(memstart));
+    return memstart == UINT64_MAX;
+}
+
+static bool axion29_payload_capable(const char *img, int len)
+{
+    char magic[MAGIC_LEN] = KP_MAGIC;
+    if (len < (int)sizeof(preset_t) || memcmp(img, magic, MAGIC_LEN)) return false;
+    const preset_t *preset = (const preset_t *)img;
+    uint64_t flags = preset->header.config_flags;
+    const uint64_t required = CONFIG_ANDROID | CONFIG_FLAG_MEMBLOCK_RESERVE_ABI |
+                              CONFIG_FLAG_AXION29_MAP;
+    return (flags & required) == required && !(flags & CONFIG_FLAG_X86_64);
+}
+
+static void axion29_map_contract(map_symbol_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->memblock_reserve_relo = 0x00498884;
+    s->memblock_free_relo = 0x004986ec;
+    s->memblock_mark_nomap_relo = 0x00498c6c;
+    s->memblock_phys_alloc_relo = 0x023c85d4;
+    s->memblock_phys_alloc_type = MAP_SYM_MEMBLOCK_PHYS_ALLOC_TRY_NID;
+    /* With the explicit flag this field holds a data-symbol offset. */
+    s->memblock_virt_alloc_relo = 0x01b93a88;
+    s->memblock_virt_alloc_type = KP_MAP_RESERVE_ABI_MODERN | KP_MAP_LINEAR_FROM_MEMSTART;
+}
+
 int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path, const char *superkey,
                          bool root_key, const char **additional, extra_config_t *extra_configs,
                          int extra_config_num, char **out_kimg, int *out_kimg_len)
@@ -669,14 +731,21 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
         tools_loge_exit("analyze_kallsym_info error\n");
     }
-    /* The new symbol format is validated for offline inspection only until
-     * ARM64 runtime/relocation compatibility has been qualified. */
+    bool experimental_axion29 = false;
     if (kallsym.has_place_relative) {
         log_reservation_abi(&kallsym, kallsym_kimg, pimg.ori_kimg_len);
-        tools_loge_exit("place-relative kallsyms: dump-only experimental support; patching disabled\n");
+        const char *opt = getenv("KP_AXION29_OFFLINE_TEST");
+        if (!opt || strcmp(opt, "1") || pimg.preset || extra_config_num ||
+            (additional && additional[0]) || !superkey || !superkey[0] ||
+            strlen(superkey) >= SUPER_KEY_LEN || kinfo->page_shift != 12 ||
+            kinfo->kernel_size != 0x2b90000 ||
+            !axion29_verified_target(&kallsym, kallsym_kimg, pimg.ori_kimg_len))
+            tools_loge_exit("place-relative kallsyms: patching disabled outside exact Axion 2.9 offline experiment\n");
+        experimental_axion29 = true;
+        tools_logw("Axion 2.9 offline experimental generation; boot execution UNQUALIFIED\n");
     }
 
-    if (kver > 395008) {
+    if (!experimental_axion29 && kver > 395008) {
         if(disable_pi_map(kernel_file.kimg, kernel_file.kimg_len))   //395008= (6<<16)+(7<<8)
         {
             tools_logi("kernel have patched or not found\n");
@@ -709,6 +778,8 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     char *kpimg = NULL;
     int kpimg_len = 0;
     read_file_align(kpimg_path, &kpimg, &kpimg_len, 0x10);
+    if (experimental_axion29 && !axion29_payload_capable(kpimg, kpimg_len))
+        tools_loge_exit("Axion 2.9 experimental generation requires matched ARM64 Android mapping runtime\n");
 
     // extra
     int extra_size = 0;
@@ -905,7 +976,10 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     }
 
     // map symbol
-    fillin_map_symbol(&kallsym, kallsym_kimg, &setup->map_symbol, kinfo->is_be);
+    if (experimental_axion29)
+        axion29_map_contract(&setup->map_symbol);
+    else
+        fillin_map_symbol(&kallsym, kallsym_kimg, &setup->map_symbol, kinfo->is_be);
 
     // header backup
     memcpy(setup->header_backup, kallsym_kimg, sizeof(setup->header_backup));
