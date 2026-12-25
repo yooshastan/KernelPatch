@@ -1160,6 +1160,136 @@ R kallsyms_markers
 R kallsyms_token_table
 R kallsyms_token_index
 */
+
+/*
+ * New ARM64 kallsyms images may store signed 32-bit displacements relative
+ * to the address of each entry, after the token index. Work in image-relative
+ * coordinates so no guessed virtual base or relocation pass is needed.
+ * Accept only a fully verified KALLSYMS_ALL layout. Keep other formats on
+ * the existing paths; the patcher separately gates this experimental format.
+ */
+static int validate_place_relative(kallsym_t *info, char *img, int32_t imglen,
+                                   int32_t start, int32_t n, int64_t extent)
+{
+    const int32_t names = info->kallsyms_names_offset;
+    const int32_t markers = info->kallsyms_markers_offset;
+    const int32_t tokens = info->kallsyms_token_table_offset;
+    const int32_t index = info->kallsyms_token_index_offset;
+    const int64_t end = (int64_t)start + (int64_t)n * 4;
+    if (start < 0 || end > imglen) return -1;
+
+    /* Validate the token index and bound decompression of every name. */
+    size_t lens[KSYM_TOKEN_NUMS];
+    for (int i = 0; i < KSYM_TOKEN_NUMS; i++) {
+        int32_t off = (int32_t)uint_unpack(img + index + i * 2, 2, 0);
+        if (off < 0 || off >= index - tokens) return -1;
+        char *p = img + tokens + off;
+        if (info->kallsyms_token_table[i] != p) return -1;
+        char *nul = memchr(p, 0, (size_t)(index - tokens - off));
+        if (!nul) return -1;
+        lens[i] = (size_t)(nul - p);
+    }
+
+    const char *anchor_names[] = {
+        "_text", "kallsyms_num_syms", "kallsyms_names",
+        "kallsyms_markers", "kallsyms_token_table", "kallsyms_token_index",
+        "kallsyms_offsets"
+    };
+    int32_t anchor_offsets[] = { 0, names - 4, names, markers, tokens, index, start };
+    unsigned int found = 0;
+    int banner = -1;
+    int32_t pos = names;
+    int64_t prev = -1;
+    for (int32_t i = 0; i < n; i++) {
+        int64_t entry = (int64_t)start + (int64_t)i * 4;
+        int64_t addr = entry + (int32_t)uint_unpack(img + entry, 4, 0);
+        if (addr < 0 || addr < prev || addr > extent || addr > INT32_MAX) return -1;
+        prev = addr;
+        if ((i & 255) == 0) {
+            int64_t m = (int64_t)markers + (i / 256) * 4;
+            if (m + 4 > tokens || uint_unpack(img + m, 4, 0) != (uint32_t)(pos - names))
+                return -1;
+        }
+
+        if (pos >= markers) return -1;
+        int len = (uint8_t)img[pos++];
+        if (len & 128) {
+            if (pos >= markers) return -1;
+            len = (len & 127) | ((uint8_t)img[pos++] << 7);
+        }
+        if (len <= 0 || len >= KSYM_SYMBOL_LEN || len > markers - pos) return -1;
+        char sym[KSYM_SYMBOL_LEN];
+        size_t used = 0;
+        for (int j = 0; j < len; j++) {
+            unsigned int tok = (uint8_t)img[pos++];
+            size_t skip = (j == 0);
+            if (lens[tok] < skip) return -1;
+            size_t bytes = lens[tok] - skip;
+            if (bytes >= sizeof(sym) - used) return -1;
+            memcpy(sym + used, info->kallsyms_token_table[tok] + skip, bytes);
+            used += bytes;
+        }
+        if (!used) return -1;
+        sym[used] = 0;
+        for (unsigned int j = 0; j < ARRAY_SIZE(anchor_names); j++) {
+            if (!strcmp(sym, anchor_names[j])) {
+                if (addr != anchor_offsets[j]) return -1;
+                found |= 1u << j;
+            }
+        }
+        if (!strcmp(sym, "linux_banner")) {
+            for (int j = 0; j < info->banner_num; j++) {
+                if (addr == info->linux_banner_offset[j] && addr + 14 <= imglen &&
+                    !memcmp(img + addr, "Linux version ", 14)) banner = j;
+            }
+        }
+    }
+    if (found != (1u << ARRAY_SIZE(anchor_names)) - 1 || banner < 0) return -1;
+    if (markers - pos > 16) return -1;
+    for (; pos < markers; pos++) if (img[pos]) return -1;
+    info->symbol_banner_idx = banner;
+    return 0;
+}
+
+static int find_place_relative(kallsym_t *info, char *img, int32_t imglen)
+{
+    if (info->arch != ARM64 || !info->is_64 || info->is_be || imglen < 64 ||
+        memcmp(img + 56, "ARM\x64", 4)) return -1;
+
+    uint64_t extent = uint_unpack(img + 16, 8, 0);
+    if (extent < (uint32_t)imglen || extent > INT32_MAX) return -1;
+    int32_t names = info->kallsyms_names_offset;
+    int32_t markers = info->kallsyms_markers_offset;
+    int32_t tokens = info->kallsyms_token_table_offset;
+    int32_t index = info->kallsyms_token_index_offset;
+    if (names < 4 || names >= markers || markers >= tokens || tokens >= index ||
+        (int64_t)index + 512 > imglen || get_markers_elem_size(info) != 4) return -1;
+
+    uint32_t n = (uint32_t)uint_unpack(img + names - 4, 4, 0);
+    if (n < KSYM_MIN_NEQ_SYMS || n > KSYM_MAX_SYMS ||
+        (int64_t)markers + ((n + 255) / 256) * 4 > tokens) return -1;
+
+    int64_t first = (int64_t)index + 512;
+    for (int64_t candidate = first; candidate <= first + 64 && candidate + 4 <= imglen;
+         candidate += 4) {
+        if (candidate > first && uint_unpack(img + candidate - 4, 4, 0)) break;
+        if (validate_place_relative(info, img, imglen, (int32_t)candidate, n, extent)) continue;
+        info->has_place_relative = 1;
+        info->has_relative_base = 0;
+        info->kallsyms_num_syms = (int32_t)n;
+        info->kallsyms_num_syms_offset = names - 4;
+        info->kallsyms_offsets_offset = (int32_t)candidate;
+        info->_approx_addresses_or_offsets_offset = (int32_t)candidate;
+        info->_approx_addresses_or_offsets_end = (int32_t)(candidate + (int64_t)n * 4);
+        info->_approx_addresses_or_offsets_num = (int32_t)n;
+        info->is_kallsysms_all_yes = 1;
+        tools_logi("verified ARM64 place-relative kallsyms: table=0x%08x, count=%u\n",
+                   (unsigned int)candidate, n);
+        return 0;
+    }
+    return -1;
+}
+
 int analyze_kallsym_info(kallsym_t *info, char *img, int32_t imglen, enum arch_type arch, int32_t is_64)
 {
     memset(info, 0, sizeof(kallsym_t));
@@ -1184,6 +1314,12 @@ int analyze_kallsym_info(kallsym_t *info, char *img, int32_t imglen, enum arch_t
     int raw_layout_ready = 0;
     if (!find_markers(&raw_layout, img, imglen) && !find_names(&raw_layout, img, imglen)) {
         raw_layout_ready = 1;
+    }
+
+    /* New-format verification is read-only and must precede relocation. */
+    if (raw_layout_ready && !find_place_relative(&raw_layout, img, imglen)) {
+        *info = raw_layout;
+        return 0;
     }
 
     char *copied_img = (char *)malloc(imglen);
@@ -1238,6 +1374,12 @@ int32_t get_symbol_index_offset(kallsym_t *info, char *img, int32_t index)
     int32_t elem_size;
     int32_t pos;
     if (index < 0 || index >= info->kallsyms_num_syms) return -1;
+    if (info->has_place_relative) {
+        int64_t entry = (int64_t)info->kallsyms_offsets_offset + (int64_t)index * 4;
+        if (entry < 0 || entry + 4 > info->_approx_addresses_or_offsets_end) return -1;
+        int64_t offset = entry + (int32_t)uint_unpack(img + entry, 4, info->is_be);
+        return offset < 0 || offset > INT32_MAX ? -1 : (int32_t)offset;
+    }
     if (info->has_relative_base) {
         elem_size = get_offsets_elem_size(info);
         pos = info->kallsyms_offsets_offset;
