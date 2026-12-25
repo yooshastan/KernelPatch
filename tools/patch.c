@@ -666,6 +666,16 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     find_linux_banner(&kallsym, kallsym_kimg, pimg.ori_kimg_len, &kver);
     bool is_gki = kver >= 330240;  // 5.10
     tools_logi("is_gki: %s\n", is_gki ? "true" : "false");
+    if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
+        tools_loge_exit("analyze_kallsym_info error\n");
+    }
+    /* The new symbol format is validated for offline inspection only until
+     * ARM64 runtime/relocation compatibility has been qualified. */
+    if (kallsym.has_place_relative) {
+        log_reservation_abi(&kallsym, kallsym_kimg, pimg.ori_kimg_len);
+        tools_loge_exit("place-relative kallsyms: dump-only experimental support; patching disabled\n");
+    }
+
     if (kver > 395008) {
         if(disable_pi_map(kernel_file.kimg, kernel_file.kimg_len))   //395008= (6<<16)+(7<<8)
         {
@@ -675,16 +685,6 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
         }
 
 
-    }
-
-    if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
-        tools_loge_exit("analyze_kallsym_info error\n");
-    }
-    /* The new symbol format is validated for offline inspection only until
-     * ARM64 runtime/relocation compatibility has been qualified. */
-    if (kallsym.has_place_relative) {
-        log_reservation_abi(&kallsym, kallsym_kimg, pimg.ori_kimg_len);
-        tools_loge_exit("place-relative kallsyms: dump-only experimental support; patching disabled\n");
     }
 
     // locate the kernel's own IKCONFIG gzip blob; runtime puff-inflates it
@@ -1135,7 +1135,38 @@ int reset_key(const char *kimg_path, const char *out_path, const char *superkey)
     return 0;
 }
 
-int dump_kallsym(const char *kimg_path)
+/* Compare the selected kernel ABI to the linked runtime header only.
+ * A matching header does not establish that early boot execution is safe. */
+static int inspect_runtime_pair(kallsym_t *info, char *img, int len, const char *path)
+{
+    char *payload = NULL;
+    int bytes = 0;
+    read_file(path, &payload, &bytes);
+    char magic[MAGIC_LEN] = KP_MAGIC;
+    int result = -1;
+    if (bytes < (int)sizeof(preset_t) || memcmp(payload, magic, MAGIC_LEN)) {
+        tools_loge("runtime pair: invalid payload header\n");
+        goto out;
+    }
+    const preset_t *preset = (const preset_t *)payload;
+    uint64_t flags = preset->header.config_flags;
+    enum kp_btf_reserve_abi abi = inspect_reservation_abi(info, img, len);
+    if (!(flags & CONFIG_ANDROID) || (flags & CONFIG_FLAG_X86_64) ||
+        abi == KP_BTF_UNKNOWN ||
+        (abi == KP_BTF_MODERN && !(flags & CONFIG_FLAG_MEMBLOCK_RESERVE_ABI))) {
+        tools_loge("runtime pair: unsupported architecture or reservation ABI\n");
+        goto out;
+    }
+    tools_logi("runtime pair: %s reservation ABI matched (inspection only)\n",
+               abi == KP_BTF_MODERN ? "modern" : "legacy");
+    tools_logi("runtime pair: boot execution unqualified; no patch authorized\n");
+    result = 0;
+out:
+    free(payload);
+    return result;
+}
+
+int dump_kallsym(const char *kimg_path, const char *kpimg_path)
 {
     if (!kimg_path) tools_loge_exit("empty kernel image\n");
     set_log_enable(true);
@@ -1146,6 +1177,10 @@ int dump_kallsym(const char *kimg_path)
     bool bzimage = is_x86_bzimage(probe, probe_len);
     free(probe);
     if (bzimage) {
+        if (kpimg_path) {
+            tools_loge("runtime pair inspection is ARM64-only\n");
+            return -1;
+        }
         x86_bzimage_t image;
         if (load_x86_bzimage(kimg_path, &image)) {
             fprintf(stderr, "load x86 bzImage error\n");
@@ -1173,10 +1208,11 @@ int dump_kallsym(const char *kimg_path)
         return -1;
     }
     log_reservation_abi(&kallsym, kernel_file.kimg, kernel_file.kimg_len);
+    int pair_rc = kpimg_path ? inspect_runtime_pair(&kallsym, kernel_file.kimg, kernel_file.kimg_len, kpimg_path) : 0;
     dump_all_symbols(&kallsym, kernel_file.kimg);
     set_log_enable(false);
     free_kernel_file(&kernel_file);
-    return 0;
+    return pair_rc;
 }
 int dump_ikconfig(const char *kimg_path)
 {
