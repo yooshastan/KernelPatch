@@ -51,6 +51,8 @@ jobs:
         run: |
           make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 -j2 kpimg.elf
           aarch64-none-elf-size -A kernel/kpimg.elf
+      - name: Verify linked ARM64 caller context
+        run: python3 tools/check_map_return.py kernel/kpimg.elf
       - name: Check runtime capability on linked output (offline, no runtime publication)
         run: |
           aarch64-none-elf-objcopy -O binary -S kernel/kpimg.elf "$RUNNER_TEMP/kpimg-capability-test"
