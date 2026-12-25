@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import struct
+import subprocess
 from pathlib import Path
 from audit_memblock_abi import audit
 
@@ -79,13 +80,18 @@ def preflight(image, lines, runtime=None):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('image', type=Path, help='raw decompressed ARM64 Image')
-    p.add_argument('symbols', type=Path, help='native kptools -d output for this Image')
+    p.add_argument('--kptools', required=True, type=Path, help='native kptools executable')
     p.add_argument('--runtime', type=Path, help='optional raw kpimg header capability check')
     a = p.parse_args()
     try:
-        result = preflight(a.image.read_bytes(), a.symbols.read_text().splitlines(),
+        image = a.image.read_bytes()
+        dump = subprocess.run([str(a.kptools.resolve()), '-d', '-i', str(a.image.resolve())],
+                              capture_output=True, text=True, check=True, timeout=120)
+        if a.image.read_bytes() != image:
+            raise ValueError('input image changed during inspection')
+        result = preflight(image, dump.stdout.splitlines(),
                            a.runtime.read_bytes() if a.runtime else None)
         print(json.dumps(result, indent=2, sort_keys=True))
         raise SystemExit(0 if result['signature_and_symbol_checks_pass'] else 1)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         p.exit(1, f'FAIL: {exc}\n')
