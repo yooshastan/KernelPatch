@@ -35,6 +35,10 @@ jobs:
         run: |
           make -C kernel TARGET_COMPILE=aarch64-linux-gnu- ANDROID=1 base/map.o
           aarch64-linux-gnu-readelf -h kernel/base/map.o
+      - name: Link ARM64 Android runtime (linker layout checks, no payload publication)
+        run: |
+          make -C kernel TARGET_COMPILE=aarch64-linux-gnu- ANDROID=1 -j2 kpimg.elf
+          aarch64-linux-gnu-size -A kernel/kpimg.elf
       - name: Upload offline inspection tool
         uses: actions/upload-artifact@v6
         with:
