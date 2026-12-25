@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: linux-7x-offline-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   offline:
     runs-on: ubuntu-24.04
@@ -13,7 +16,7 @@ jobs:
         with:
           submodules: recursive
       - name: Install compiler dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
       - name: Generate shared headers (upstream build procedure)
         run: TARGET_COMPILE=placeholder make -C kernel hdr
       - name: Build native host tools
@@ -28,6 +31,10 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror tools/test_memblock_abi.c -o /tmp/test_memblock_abi
           /tmp/test_memblock_abi
+      - name: Compile ARM64 early-boot mapping object (no boot artifact)
+        run: |
+          make -C kernel TARGET_COMPILE=aarch64-linux-gnu- ANDROID=1 base/map.o
+          aarch64-linux-gnu-readelf -h kernel/base/map.o
       - name: Upload offline inspection tool
         uses: actions/upload-artifact@v6
         with:
