@@ -39,4 +39,23 @@ static inline int kp_reserve_dispatch(uint64_t map_flags, uintptr_t address,
     return kp_reserve_legacy((kp_reserve_legacy_fn)address, base, size);
 }
 
+
+/*
+ * Experimental 39-bit / 4 KiB direct-map arithmetic. The memory base must
+ * come from the initialized kernel value, not from an allocation probe.
+ * Keep this separate from the reservation ABI: neither implies the other.
+ * Returns 0 for unsupported geometries; the caller must not dereference
+ * any resulting address on failure.
+ */
+static inline int kp_direct_map_offset39(uint64_t va_bits, uint64_t page_shift,
+                                         uint64_t memstart, uint64_t *offset)
+{
+    if (!offset || va_bits != 39 || page_shift != 12)
+        return 0;
+    if (memstart >= (1ull << 48) || (memstart & ((1ull << 30) - 1)))
+        return 0;
+    *offset = 0xffffff8000000000ull - memstart;
+    return 1;
+}
+
 #endif
