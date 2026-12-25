@@ -1,0 +1,23 @@
+name: Experimental Linux 7.x offline checks
+on:
+  push:
+    branches: [linux-7x-compat]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential zlib1g-dev
+      - name: Build native host tools
+        run: make -C tools -j2
+      - name: Run independent validator regression tests
+        run: python3 -m unittest discover -s tools -p test_diagnose_place_relative.py -v
+      - name: Upload offline inspection tool
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-7x-kptools-diagnostic
+          path: tools/kptools
