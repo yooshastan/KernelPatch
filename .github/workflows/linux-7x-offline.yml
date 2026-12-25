@@ -45,6 +45,26 @@ jobs:
         run: |
           make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 -j2 kpimg.elf
           aarch64-none-elf-size -A kernel/kpimg.elf
+      - name: Check runtime capability on linked output (offline, no runtime publication)
+        run: |
+          aarch64-none-elf-objcopy -O binary -S kernel/kpimg.elf "$RUNNER_TEMP/kpimg-capability-test"
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test" > "$RUNNER_TEMP/kpimg-info"
+          grep -Fx 'memblock_reserve_abi=dual' "$RUNNER_TEMP/kpimg-info"
+          python3 - "$RUNNER_TEMP/kpimg-capability-test" <<'PY'
+          import sys, struct
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          data = bytearray(p.read_bytes())
+          assert data.startswith(b'KP1158')
+          flags = struct.unpack_from('<Q', data, 16)[0]
+          assert flags & 8 and not flags & 4
+          struct.pack_into('<Q', data, 16, flags & ~8)
+          p.with_suffix('.legacy').write_bytes(data)
+          struct.pack_into('<Q', data, 16, flags | 4)
+          p.with_suffix('.x86').write_bytes(data)
+          PY
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test.legacy" | grep -Fx 'memblock_reserve_abi=legacy'
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test.x86" | grep -Fx 'memblock_reserve_abi=legacy'
       - name: Upload offline inspection tool
         uses: actions/upload-artifact@v6
         with:
