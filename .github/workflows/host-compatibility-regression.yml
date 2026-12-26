@@ -1,0 +1,35 @@
+name: Host-only compatibility regression
+on:
+  push:
+    branches: [qualification/host-regression]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Record exact source
+        run: |
+          git rev-parse HEAD
+          "$CC" --version
+      - name: Run parser recognition tests
+        run: python3 -m unittest discover -s tools -p test_diagnose_place_relative.py -v
+      - name: Run existing inert allocation and permission model tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in extent layout image; do
+            "$CC" -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -iquote kernel/include "tools/test_kpm_${name}.c" -o "$RUNNER_TEMP/test_${name}"
+            "$RUNNER_TEMP/test_${name}"
+          done
+      - name: Report scope
+        run: |
+          echo 'Host-only tests; no Android runtime execution, no patch generation, no boot image, no APK.' >> "$GITHUB_STEP_SUMMARY"
