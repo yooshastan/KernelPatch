@@ -23,6 +23,7 @@
 #include "symbol_lookup_scan.h"
 #include <arm64_pool_audit.h>
 #include <axion_kpm_pool.h>
+#include <kp_hook_slot.h>
 
 #define bits(n, high, low) (((n) << (63u - (high))) >> (63u - (high) + (low)))
 #define align_floor(x, align) ((uint64_t)(x) & ~((uint64_t)(align) - 1))
@@ -503,19 +504,19 @@ static int axion_direct_hole(uint64_t pa)
     return 0;
 }
 
-static int axion_pool_range_valid(unsigned int first, unsigned int count,
-                                  enum kp_image_prot prot)
+static int axion_reserved_range_valid(uint64_t base, unsigned int pages,
+                                      unsigned int first, unsigned int count,
+                                      enum kp_image_prot prot)
 {
     if (!kp_axion_pool_required() || page_shift != 12 || va_bits != 39 ||
         page_level != 3 || !has_vmalloc_area() ||
-        _kp_rox_end - _kp_rox_start != KP_LAYOUT_LIMIT ||
-        (_kp_rox_start & 4095) || !count || first >= KP_EXTENT_PAGES ||
-        count > KP_EXTENT_PAGES - first || !pgd_pa ||
+        (base & 4095) || !pages || !count || first >= pages ||
+        count > pages - first || !pgd_pa ||
         pgtable_phys_kernel(pgd_va) != pgd_pa ||
         (prot != KP_IMAGE_R_NX && prot != KP_IMAGE_RW_NX && prot != KP_IMAGE_RX))
         return 0;
     for (unsigned int n = first; n < first + count; n++) {
-        uint64_t va = _kp_rox_start + (uint64_t)n * 4096;
+        uint64_t va = base + (uint64_t)n * 4096;
         uint64_t pa = kp_kimg_to_phys(va);
         uint64_t *entry = pgtable_entry_kernel(va);
         if (!entry || (*entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE ||
@@ -533,11 +534,13 @@ static int axion_pool_range_valid(unsigned int first, unsigned int count,
     return 1;
 }
 
-int kp_axion_pool_protect(unsigned int first, unsigned int count, enum kp_image_prot prot)
+static int axion_reserved_protect(uint64_t base, unsigned int pages,
+                                   unsigned int first, unsigned int count,
+                                   enum kp_image_prot prot)
 {
-    if (!axion_kpm_pool_ready || !axion_pool_range_valid(first, count, prot))
+    if (!axion_reserved_range_valid(base, pages, first, count, prot))
         return -1;
-    uint64_t start = _kp_rox_start + (uint64_t)first * 4096;
+    uint64_t start = base + (uint64_t)first * 4096;
     uint64_t end = start + (uint64_t)count * 4096;
     for (uint64_t va = start; va < end; va += 4096) {
         uint64_t *entry = pgtable_entry_kernel(va);
@@ -548,6 +551,22 @@ int kp_axion_pool_protect(unsigned int first, unsigned int count, enum kp_image_
     }
     flush_tlb_kernel_range(start, end);
     return 0;
+}
+
+int kp_axion_pool_protect(unsigned int first, unsigned int count, enum kp_image_prot prot)
+{
+    if (!axion_kpm_pool_ready || _kp_rox_end - _kp_rox_start != KP_LAYOUT_LIMIT)
+        return -1;
+    return axion_reserved_protect(_kp_rox_start, KP_EXTENT_PAGES, first, count, prot);
+}
+
+int kp_axion_hook_protect(unsigned int slot, enum kp_image_prot prot)
+{
+    if (_kp_hook_end - _kp_hook_start != KP_HOOK_SLOT_POOL_BYTES ||
+        slot >= KP_HOOK_SLOT_COUNT)
+        return -1;
+    return axion_reserved_protect(_kp_hook_start, KP_HOOK_SLOT_COUNT * 2,
+                                   KP_HOOK_SLOT_COUNT + slot, 1, prot);
 }
 
 static void prot_myself()
@@ -620,17 +639,26 @@ static void prot_myself()
                     _kp_extra_start - align_data_end) / page_size));
     }
 
-    // rwx for hook
     _kp_hook_start = (uint64_t)align_extra_end;
     _kp_hook_end = _kp_hook_start + HOOK_ALLOC_SIZE;
     log_boot("Hook: %llx, %llx\n", _kp_hook_start, _kp_hook_end);
 
-    for (uint64_t i = _kp_hook_start; i < _kp_hook_end; i += page_size) {
-        uint64_t *pte = pgtable_entry_kernel(i);
-        *pte = (*pte | PTE_DBM | PTE_SHARED) & ~PTE_PXN & ~PTE_RDONLY & ~PTE_GP;
+    if (kp_axion_pool_required()) {
+        if (HOOK_ALLOC_SIZE != KP_HOOK_SLOT_POOL_BYTES) __builtin_trap();
+        protect_axion_padding(_kp_hook_start, _kp_hook_end);
+        if (axion_reserved_protect(_kp_hook_start, KP_HOOK_SLOT_COUNT * 2,
+                                   0, KP_HOOK_SLOT_COUNT, KP_IMAGE_RW_NX) ||
+            hook_mem_add_split(_kp_hook_start, HOOK_ALLOC_SIZE))
+            __builtin_trap();
+        log_boot("Axion hook split: 128 RW/NX metadata pages, 128 RO/NX code pages (experimental)\n");
+    } else {
+        for (uint64_t i = _kp_hook_start; i < _kp_hook_end; i += page_size) {
+            uint64_t *pte = pgtable_entry_kernel(i);
+            *pte = (*pte | PTE_DBM | PTE_SHARED) & ~PTE_PXN & ~PTE_RDONLY & ~PTE_GP;
+        }
+        flush_tlb_kernel_range(_kp_hook_start, _kp_hook_end);
+        hook_mem_add(_kp_hook_start, HOOK_ALLOC_SIZE);
     }
-    flush_tlb_kernel_range(_kp_hook_start, _kp_hook_end);
-    hook_mem_add(_kp_hook_start, HOOK_ALLOC_SIZE);
 
     // rw memory
     _kp_rw_start = _kp_hook_end;
@@ -656,7 +684,8 @@ static void prot_myself()
         /* No TLSF headers inside executable pages on this target.
          * Establish idle RO/NX even if later alias validation fails. */
         protect_axion_padding(_kp_rox_start, _kp_rox_end);
-        axion_kpm_pool_ready = axion_pool_range_valid(0, KP_EXTENT_PAGES, KP_IMAGE_R_NX);
+        axion_kpm_pool_ready = _kp_rox_end - _kp_rox_start == KP_LAYOUT_LIMIT &&
+            axion_reserved_range_valid(_kp_rox_start, KP_EXTENT_PAGES, 0, KP_EXTENT_PAGES, KP_IMAGE_R_NX);
         log_boot("Axion KPM idle pool RO/NX; reserved mapping backend ready=%d (experimental)\n",
                  axion_kpm_pool_ready);
     } else {

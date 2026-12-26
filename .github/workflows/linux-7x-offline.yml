@@ -63,6 +63,10 @@ jobs:
           /tmp/test_arm64_pool_audit
           cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -no-pie -iquote kernel/include tools/test_arm64_pool_audit.c -o /tmp/test_arm64_pool_audit_sanitized
           /tmp/test_arm64_pool_audit_sanitized
+      - name: Test split hook slot geometry
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_kp_hook_slot.c -o /tmp/test_kp_hook_slot
+          /tmp/test_kp_hook_slot
       - name: Install upstream bare-metal ARM GNU toolchain
         run: |
           ARCHIVE=arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
