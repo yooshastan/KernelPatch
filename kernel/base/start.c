@@ -22,6 +22,7 @@
 #include "setup.h"
 #include "symbol_lookup_scan.h"
 #include <arm64_pool_audit.h>
+#include <axion_kpm_pool.h>
 
 #define bits(n, high, low) (((n) << (63u - (high))) >> (63u - (high) + (low)))
 #define align_floor(x, align) ((uint64_t)(x) & ~((uint64_t)(align) - 1))
@@ -462,6 +463,93 @@ static void audit_axion_pool(const char *name, uint64_t start, uint64_t end)
              name, paired_wx, unknown_pairs);
 }
 
+/* The strict Axion map path reserves the entire allocation with
+ * memblock_mark_nomap() BEFORE paging_init(), trapping on failure.
+ * Confirm the expected hole in the current 39-bit direct map. An invalid
+ * nonzero descriptor is not proof of absence. Other aliases and EL2
+ * permissions remain outside this experimental backend's guarantee. */
+static int axion_kpm_pool_ready;
+
+int kp_axion_pool_required(void)
+{
+    return kver == 0x70400 && setup_header &&
+           (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP);
+}
+
+int kp_axion_pool_ready(void)
+{
+    return axion_kpm_pool_ready;
+}
+
+static int axion_direct_hole(uint64_t pa)
+{
+    uint64_t va = phys_to_virt(pa);
+    if (va_bits != 39 || page_shift != 12 || page_level != 3 ||
+        va < 0xffffff8000000000ull || va >= 0xffffffc000000000ull ||
+        (va & 4095))
+        return 0;
+    uint64_t table = pgd_va;
+    for (int level = 1; level <= 3; level++) {
+        unsigned int shift = 12 + (3 - level) * 9;
+        uint64_t entry = *(const volatile uint64_t *)(table + ((va >> shift) & 511) * 8);
+        if (!entry) return 1;
+        if ((entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE || level == 3) return 0;
+        uint64_t table_pa = entry & 0x0000fffffffff000ull;
+        if (!table_pa || table_pa == pa) return 0;
+        table = phys_to_virt(table_pa);
+        if (table < 0xffffff8000000000ull || table >= 0xffffffc000000000ull)
+            return 0;
+    }
+    return 0;
+}
+
+static int axion_pool_range_valid(unsigned int first, unsigned int count,
+                                  enum kp_image_prot prot)
+{
+    if (!kp_axion_pool_required() || page_shift != 12 || va_bits != 39 ||
+        page_level != 3 || !has_vmalloc_area() ||
+        _kp_rox_end - _kp_rox_start != KP_LAYOUT_LIMIT ||
+        (_kp_rox_start & 4095) || !count || first >= KP_EXTENT_PAGES ||
+        count > KP_EXTENT_PAGES - first || !pgd_pa ||
+        pgtable_phys_kernel(pgd_va) != pgd_pa ||
+        (prot != KP_IMAGE_R_NX && prot != KP_IMAGE_RW_NX && prot != KP_IMAGE_RX))
+        return 0;
+    for (unsigned int n = first; n < first + count; n++) {
+        uint64_t va = _kp_rox_start + (uint64_t)n * 4096;
+        uint64_t pa = kp_kimg_to_phys(va);
+        uint64_t *entry = pgtable_entry_kernel(va);
+        if (!entry || (*entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE ||
+            (*entry & (PTE_CONT | PTE_USER)) || !(*entry & PTE_UXN) ||
+            pgtable_phys_kernel(va) != pa || !axion_direct_hole(pa))
+            return 0;
+        /* No writable-to-executable transition in one operation. Likewise
+         * execution must already be disabled before permitting writes. */
+        if (prot == KP_IMAGE_RX &&
+            ((*entry & (PTE_RDONLY | PTE_PXN)) != (PTE_RDONLY | PTE_PXN) ||
+             (*entry & PTE_DBM)))
+            return 0;
+        if (prot == KP_IMAGE_RW_NX && !(*entry & PTE_PXN)) return 0;
+    }
+    return 1;
+}
+
+int kp_axion_pool_protect(unsigned int first, unsigned int count, enum kp_image_prot prot)
+{
+    if (!axion_kpm_pool_ready || !axion_pool_range_valid(first, count, prot))
+        return -1;
+    uint64_t start = _kp_rox_start + (uint64_t)first * 4096;
+    uint64_t end = start + (uint64_t)count * 4096;
+    for (uint64_t va = start; va < end; va += 4096) {
+        uint64_t *entry = pgtable_entry_kernel(va);
+        uint64_t value = (*entry | PTE_RDONLY | PTE_PXN | PTE_UXN) & ~PTE_DBM;
+        if (prot == KP_IMAGE_RW_NX) value = (value | PTE_DBM) & ~PTE_RDONLY;
+        if (prot == KP_IMAGE_RX) value &= ~PTE_PXN;
+        *entry = value;
+    }
+    flush_tlb_kernel_range(start, end);
+    return 0;
+}
+
 static void prot_myself()
 {
     uint64_t *kpte = pgtable_entry_kernel(kernel_stext_va);
@@ -559,26 +647,28 @@ static void prot_myself()
     flush_tlb_kernel_range(_kp_rw_start, _kp_rw_end);
     kp_rw_mem = tlsf_create_with_pool((void *)_kp_rw_start, MEMORY_RW_SIZE);
 
-    // rox memory
-    kp_rox_mem = tlsf_malloc(kp_rw_mem, tlsf_size());
-    tlsf_create(kp_rox_mem);
-
+    // Module image pool. Legacy targets keep their existing allocator.
     _kp_rox_start = _kp_rw_end;
     _kp_rox_end = _kp_rox_start + MEMORY_ROX_SIZE;
     log_boot("ROX: %llx, %llx\n", _kp_rox_start, _kp_rox_end);
 
-    tlsf_add_pool(kp_rox_mem, (void *)_kp_rox_start, MEMORY_ROX_SIZE);
-
-    for (uint64_t i = _kp_rox_start; i < _kp_rox_end; i += page_size) {
-        uint64_t *pte = pgtable_entry_kernel(i);
-        *pte = (*pte | PTE_SHARED) & ~PTE_PXN & ~PTE_GP;
-        // todo: tlsf malloc block_split will write to alloced memory
-        // if (has_vmalloc_area()) {
-        // *pte |= PTE_RDONLY;
-        // *pte &= ~PTE_DBM;
-        // }
+    if (kp_axion_pool_required()) {
+        /* No TLSF headers inside executable pages on this target.
+         * Establish idle RO/NX even if later alias validation fails. */
+        protect_axion_padding(_kp_rox_start, _kp_rox_end);
+        axion_kpm_pool_ready = axion_pool_range_valid(0, KP_EXTENT_PAGES, KP_IMAGE_R_NX);
+        log_boot("Axion KPM idle pool RO/NX; reserved mapping backend ready=%d (experimental)\n",
+                 axion_kpm_pool_ready);
+    } else {
+        kp_rox_mem = tlsf_malloc(kp_rw_mem, tlsf_size());
+        tlsf_create(kp_rox_mem);
+        tlsf_add_pool(kp_rox_mem, (void *)_kp_rox_start, MEMORY_ROX_SIZE);
+        for (uint64_t i = _kp_rox_start; i < _kp_rox_end; i += page_size) {
+            uint64_t *pte = pgtable_entry_kernel(i);
+            *pte = (*pte | PTE_SHARED) & ~PTE_PXN & ~PTE_GP;
+        }
+        flush_tlb_kernel_range(_kp_rox_start, _kp_rox_end);
     }
-    flush_tlb_kernel_range(_kp_rox_start, _kp_rox_end);
 
     if (kver == 0x70400 && setup_header &&
         (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP)) {

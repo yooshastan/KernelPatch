@@ -8,6 +8,7 @@
 
 #include <asm-generic/module.h>
 #include <kpmodule.h>
+#include <kpm_extent.h>
 
 struct load_info
 {
@@ -51,6 +52,8 @@ struct module
     unsigned int ro_size;
 
     void *start;
+    struct kp_extent_handle image_extent;
+    int image_exposed;
 
     struct list_head list;
 };

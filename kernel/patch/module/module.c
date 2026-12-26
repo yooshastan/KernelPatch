@@ -7,6 +7,8 @@
 #include <pgtable.h>
 #include <kpmalloc.h>
 #include <kpm_layout.h>
+#include <axion_kpm_pool.h>
+#include <kp_spinlock.h>
 #include <kputils.h>
 #include <linux/err.h>
 #include <linux/string.h>
@@ -394,15 +396,100 @@ static int rewrite_section_headers(struct load_info *info)
     return 0;
 }
 
+/* Only the exact experimental Axion target uses this out-of-line allocator.
+ * Pool metadata is in the KP data segment; no executable-page allocator
+ * headers. Serialize permission transitions, not arbitrary module callbacks. */
+static struct kp_extent_pool axion_images;
+static spinlock_t axion_image_lock;
+
+static int axion_image_protect(void *ctx, unsigned int first, unsigned int count,
+                               enum kp_image_prot prot)
+{
+    (void)ctx;
+    return kp_axion_pool_protect(first, count, prot);
+}
+static int axion_image_zero(void *ctx, unsigned int first, unsigned int count)
+{
+    (void)ctx;
+    memset((void *)(_kp_rox_start + (uint64_t)first * KP_LAYOUT_PAGE), 0,
+           (unsigned long)count * KP_LAYOUT_PAGE);
+    return 0;
+}
+static int axion_image_sync(void *ctx, unsigned int first, unsigned int count)
+{
+    (void)ctx;
+    __flush_dcache_area((void *)(_kp_rox_start + (uint64_t)first * KP_LAYOUT_PAGE),
+                       (unsigned long)count * KP_LAYOUT_PAGE);
+    flush_icache_all();
+    return 0;
+}
+static const struct kp_image_ops axion_image_ops = {
+    axion_image_protect, axion_image_zero, axion_image_sync
+};
+
+static struct kp_layout module_image_layout(const struct module *mod)
+{
+    return (struct kp_layout){ .cursor = mod->size, .rx_end = mod->text_size,
+        .ro_end = mod->ro_size, .phase = KP_LAYOUT_RW, .finished = 1 };
+}
+
+static int stage_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) {
+        mod->start = kp_malloc_exec(mod->size);
+        return mod->start ? 0 : -ENOMEM;
+    }
+    if (!kp_axion_pool_ready()) return -EOPNOTSUPP;
+    struct kp_layout layout = module_image_layout(mod);
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    int rc = kp_image_stage(&axion_images, &layout, &axion_image_ops, 0,
+                            &mod->image_extent);
+    if (!rc)
+        mod->start = (void *)(_kp_rox_start + (uint64_t)mod->image_extent.first * KP_LAYOUT_PAGE);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    return rc ? -ENOMEM : 0;
+}
+
+static int seal_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) return 0;
+    struct kp_layout layout = module_image_layout(mod);
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    int rc = kp_image_seal(&axion_images, mod->image_extent, &layout, &axion_image_ops, 0);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    return rc ? -ENOEXEC : 0;
+}
+
+/* Once module callbacks may have run, generic hook/worker quiescence is
+ * not established by the existing list RCU grace period. Retain the
+ * module and its extent until reboot instead of recycling live code. */
+static int release_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) {
+        if (mod->start) kp_free_exec(mod->start);
+        return 0;
+    }
+    if (!mod->image_extent.id) return 0;
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    if (!kp_extent_valid(&axion_images, mod->image_extent, KP_EXTENT_RETIRED))
+        kp_extent_retire(&axion_images, mod->image_extent);
+    int rc = 0;
+    if (!mod->image_exposed)
+        rc = kp_image_reclaim(&axion_images, &mod->image_extent, &axion_image_ops, 0);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    if (mod->image_exposed || rc)
+        logkfi("Axion KPM extent retained until reboot (exposed=%d, reclaim=%d)\n",
+                mod->image_exposed, rc);
+    return mod->image_exposed;
+}
+
 static int move_module(struct module *mod, struct load_info *info)
 {
     // todo:
     logki("alloc module size: %llx\n", mod->size);
-    mod->start = kp_malloc_exec(mod->size);
-    if (!mod->start) {
-        return -ENOMEM;
-    }
-    memset(mod->start, 0, mod->size);
+    int rc = stage_module_image(mod);
+    if (rc) return rc;
+    if (!kp_axion_pool_required()) memset(mod->start, 0, mod->size);
 
     /* Transfer each section which specifies SHF_ALLOC */
     logkd("final section addresses:\n");
@@ -628,8 +715,13 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
         goto free;
     }
 
+    if ((rc = seal_module_image(mod))) {
+        set_load_error(info, "module permission sealing failed");
+        goto free;
+    }
     flush_icache_all();
 
+    mod->image_exposed = 1;
     rc = (*mod->init)(mod->args, event, reserved);
 
     if (!rc) {
@@ -643,8 +735,8 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
     }
 
 free:
+    if (release_module_image(mod)) goto out;
     if (mod->args) kvfree(mod->args);
-    if (mod->start) kp_free_exec(mod->start);
 free1:
     kvfree(mod);
 out:
@@ -676,10 +768,11 @@ long unload_module(const char *name, void *__user reserved)
     /* Drain readers that found mod before it was unlinked, then free. */
     synchronize_rcu();
 
-    if (mod->args) kvfree(mod->args);
-    if (mod->ctl_args) kvfree(mod->ctl_args);
-    kp_free_exec(mod->start);
-    kvfree(mod);
+    if (!release_module_image(mod)) {
+        if (mod->args) kvfree(mod->args);
+        if (mod->ctl_args) kvfree(mod->ctl_args);
+        kvfree(mod);
+    }
     logkfi("name: %s, rc: %ld\n", name, rc);
     return rc;
 }
@@ -923,4 +1016,5 @@ void module_init()
 {
     INIT_LIST_HEAD(&modules.list);
     spin_lock_init(&module_lock);
+    spin_lock_init(&axion_image_lock);
 }
