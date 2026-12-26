@@ -396,6 +396,28 @@ uint64_t pgtable_phys(uint64_t pgd, uint64_t va)
 }
 KP_EXPORT_SYMBOL(pgtable_phys);
 
+/* The exact experimental Axion 7.4 images have 4 KiB page mappings.
+ * Alignment padding contains no live objects and never needs execution or
+ * writes. Validate every leaf before modifying the gap; do not touch a
+ * block mapping or a contiguous PTE group. This is not pool-wide W^X. */
+static void protect_axion_padding(uint64_t start, uint64_t end)
+{
+    if (end < start || (start & (page_size - 1)) || (end & (page_size - 1)))
+        __builtin_trap();
+    for (uint64_t i = start; i < end; i += page_size) {
+        uint64_t *pte = pgtable_entry_kernel(i);
+        if (!pte || (*pte & PTE_TYPE_MASK) != PTE_TYPE_PAGE ||
+            (*pte & PTE_CONT) ||
+            pgtable_phys_kernel(i) != kp_kimg_to_phys(i))
+            __builtin_trap();
+    }
+    for (uint64_t i = start; i < end; i += page_size) {
+        uint64_t *pte = pgtable_entry_kernel(i);
+        *pte = (*pte | PTE_RDONLY | PTE_PXN | PTE_UXN) & ~PTE_DBM;
+    }
+    flush_tlb_kernel_range(start, end);
+}
+
 static void prot_myself()
 {
     uint64_t *kpte = pgtable_entry_kernel(kernel_stext_va);
@@ -453,6 +475,18 @@ static void prot_myself()
         }
     }
     flush_tlb_kernel_range(_kp_extra_start, align_extra_end);
+
+    /* Preserve legacy targets. For the exact gated Axion experiment,
+     * remove the two unused alignment gaps from executable memory. */
+    if (kver == 0x70400 && setup_header &&
+        (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP)) {
+        if (page_shift != 12 || !has_vmalloc_area()) __builtin_trap();
+        protect_axion_padding(align_text_end, data_start);
+        protect_axion_padding(align_data_end, _kp_extra_start);
+        log_boot("Axion padding protected: %llu pages; executable pools remain unqualified\n",
+                 (unsigned long long)((data_start - align_text_end +
+                    _kp_extra_start - align_data_end) / page_size));
+    }
 
     // rwx for hook
     _kp_hook_start = (uint64_t)align_extra_end;
