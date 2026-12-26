@@ -755,42 +755,48 @@ static int resolve_axion29_struct_btf(void)
         return -1;
     }
 
-    /* Exact layout checked against both allowlisted kernels. Values are
-     * validated through the runtime BTF reader before publication. */
-    static const struct {
-        int16_t *dst;
-        const char *type;
-        const char *member;
-        int16_t expected;
-    } fields[] = {
-#define AX_TASK(m, o) { &task_struct_offset.m##_offset, "task_struct", #m, o }
-#define AX_CRED(m, o) { &cred_offset.m##_offset, "cred", #m, o }
-        AX_TASK(stack, 56),
-        AX_TASK(pid, 1920), AX_TASK(tgid, 1924),
-        AX_TASK(real_cred, 2392), AX_TASK(cred, 2400),
-        AX_TASK(comm, 2416), AX_TASK(fs, 2464), AX_TASK(files, 2472),
-        AX_TASK(seccomp, 2616), AX_TASK(security, 3392),
-        AX_TASK(mm, 1792), AX_TASK(active_mm, 1800),
-        AX_CRED(uid, 8), AX_CRED(gid, 12),
-        AX_CRED(suid, 16), AX_CRED(sgid, 20),
-        AX_CRED(euid, 24), AX_CRED(egid, 28),
-        AX_CRED(fsuid, 32), AX_CRED(fsgid, 36),
-        AX_CRED(securebits, 40),
-        AX_CRED(cap_inheritable, 48), AX_CRED(cap_permitted, 56),
-        AX_CRED(cap_effective, 64), AX_CRED(cap_bset, 72),
-        AX_CRED(cap_ambient, 80),
-        { &mm_struct_offset.pgd_offset, "mm_struct", "pgd", 104 },
+    /* No statically initialized pointers: this runtime is relocated without
+     * ELF dynamic relocation. Materialize each name through PC-relative code.
+     * Keep validation separate from publication. */
+#define AX_CHECK(t, m, o) do { \
+        long actual = kp_btf_member_offset(t, #m); \
+        if (actual != (o)) { \
+            log_boot("Axion BTF mismatch: %s.%s got %ld expected %d\n", t, #m, actual, (o)); \
+            return -1; \
+        } \
+    } while (0)
+#define AX_TASK(m, o) AX_CHECK("task_struct", m, o)
+#define AX_CRED(m, o) AX_CHECK("cred", m, o)
+    AX_TASK(stack, 56);
+    AX_TASK(pid, 1920);
+    AX_TASK(tgid, 1924);
+    AX_TASK(real_cred, 2392);
+    AX_TASK(cred, 2400);
+    AX_TASK(comm, 2416);
+    AX_TASK(fs, 2464);
+    AX_TASK(files, 2472);
+    AX_TASK(seccomp, 2616);
+    AX_TASK(security, 3392);
+    AX_TASK(mm, 1792);
+    AX_TASK(active_mm, 1800);
+    AX_CRED(uid, 8);
+    AX_CRED(gid, 12);
+    AX_CRED(suid, 16);
+    AX_CRED(sgid, 20);
+    AX_CRED(euid, 24);
+    AX_CRED(egid, 28);
+    AX_CRED(fsuid, 32);
+    AX_CRED(fsgid, 36);
+    AX_CRED(securebits, 40);
+    AX_CRED(cap_inheritable, 48);
+    AX_CRED(cap_permitted, 56);
+    AX_CRED(cap_effective, 64);
+    AX_CRED(cap_bset, 72);
+    AX_CRED(cap_ambient, 80);
+    AX_CHECK("mm_struct", pgd, 104);
 #undef AX_TASK
 #undef AX_CRED
-    };
-    for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        long off = kp_btf_member_offset(fields[i].type, fields[i].member);
-        if (off != fields[i].expected) {
-            log_boot("Axion BTF mismatch: %s.%s got %ld expected %d\n",
-                     fields[i].type, fields[i].member, off, fields[i].expected);
-            return -1;
-        }
-    }
+#undef AX_CHECK
 
     /* At rest_init the boot task is current. Confirm the static kernel
      * objects and stack relationship without replacing current or credentials. */
@@ -813,8 +819,39 @@ static int resolve_axion29_struct_btf(void)
         return -1;
     }
 
-    for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
-        *fields[i].dst = fields[i].expected;
+    /* Direct PC-relative field stores; do not load destinations from
+     * a table of unrelocated link-time addresses. */
+#define AX_TASK(m, o) task_struct_offset.m##_offset = (o)
+#define AX_CRED(m, o) cred_offset.m##_offset = (o)
+    AX_TASK(stack, 56);
+    AX_TASK(pid, 1920);
+    AX_TASK(tgid, 1924);
+    AX_TASK(real_cred, 2392);
+    AX_TASK(cred, 2400);
+    AX_TASK(comm, 2416);
+    AX_TASK(fs, 2464);
+    AX_TASK(files, 2472);
+    AX_TASK(seccomp, 2616);
+    AX_TASK(security, 3392);
+    AX_TASK(mm, 1792);
+    AX_TASK(active_mm, 1800);
+    AX_CRED(uid, 8);
+    AX_CRED(gid, 12);
+    AX_CRED(suid, 16);
+    AX_CRED(sgid, 20);
+    AX_CRED(euid, 24);
+    AX_CRED(egid, 28);
+    AX_CRED(fsuid, 32);
+    AX_CRED(fsgid, 36);
+    AX_CRED(securebits, 40);
+    AX_CRED(cap_inheritable, 48);
+    AX_CRED(cap_permitted, 56);
+    AX_CRED(cap_effective, 64);
+    AX_CRED(cap_bset, 72);
+    AX_CRED(cap_ambient, 80);
+    mm_struct_offset.pgd_offset = 104;
+#undef AX_TASK
+#undef AX_CRED
 
     init_task = (struct task_struct *)task_addr;
     init_cred = (const struct cred *)cred_addr;
