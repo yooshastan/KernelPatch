@@ -10,6 +10,7 @@
 #include <hotpatch.h>
 #include <kpmalloc.h>
 #include "hmem.h"
+#include <kp_hook_slot.h>
 
 #define bits32(n, high, low) ((uint32_t)((n) << (31u - (high))) >> (31u - (high) + (low)))
 #define bit(n, st) (((n) >> (st)) & 1)
@@ -621,12 +622,16 @@ hook_err_t hook(void *func, void *replace, void **backup)
     hook->func_addr = (uint64_t)func;
     hook->origin_addr = origin_addr;
     hook->replace_addr = (uint64_t)replace;
-    hook->relo_addr = (uint64_t)hook->relo_insts;
-    *backup = (void *)hook->relo_addr;
+    hook->relo_addr = hook_mem_code_addr(hook, KP_HOOK_SLOT_RELO, (uint64_t)hook->relo_insts);
     logkv("Hook func: %llx, origin: %llx, replace: %llx, relocate: %llx, chain: %llx\n", hook->func_addr,
           hook->origin_addr, hook->replace_addr, hook->relo_addr, (uint64_t)hook);
     err = hook_prepare(hook);
     if (err) goto out;
+    if (hook_mem_publish(hook)) {
+        err = -HOOK_NO_MEM;
+        goto out;
+    }
+    *backup = (void *)hook->relo_addr;
     hook_install(hook);
     logkv("Hook func: %llx succsseed\n", hook->func_addr);
     return HOOK_NO_ERR;
@@ -757,8 +762,8 @@ hook_err_t hook_wrap(void *func, int32_t argno, void *before, void *after, void 
     hook_t *hook = &chain->hook;
     hook->func_addr = faddr;
     hook->origin_addr = origin;
-    hook->replace_addr = (uint64_t)chain->transit;
-    hook->relo_addr = (uint64_t)hook->relo_insts;
+    hook->replace_addr = hook_mem_code_addr(chain, KP_HOOK_SLOT_TRANSIT, (uint64_t)chain->transit);
+    hook->relo_addr = hook_mem_code_addr(chain, KP_HOOK_SLOT_RELO, (uint64_t)hook->relo_insts);
     logkv("Wrap func: %llx, origin: %llx, replace: %llx, relocate: %llx, chain: %llx\n", hook->func_addr,
           hook->origin_addr, hook->replace_addr, hook->relo_addr, (uint64_t)chain);
     hook_err_t err = hook_prepare(hook);
@@ -767,6 +772,10 @@ hook_err_t hook_wrap(void *func, int32_t argno, void *before, void *after, void 
     if (err) goto err;
     err = hook_chain_add(chain, before, after, udata);
     if (err) goto err;
+    if (hook_mem_publish(chain)) {
+        err = -HOOK_NO_MEM;
+        goto err;
+    }
     hook_chain_install(chain);
     logkv("Wrap func: %llx succsseed\n", hook->func_addr);
     return HOOK_NO_ERR;

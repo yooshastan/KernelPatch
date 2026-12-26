@@ -12,5 +12,10 @@ int hook_mem_add(uint64_t start, int32_t size);
 void *hook_mem_zalloc(uintptr_t origin_addr, enum hook_type type);
 void hook_mem_free(void *hook_mem);
 void *hook_get_mem_from_origin(uint64_t origin_addr);
+#ifndef CONFIG_X86_64
+int hook_mem_add_split(uint64_t start, int32_t size);
+uint64_t hook_mem_code_addr(void *object, unsigned int offset, uint64_t legacy);
+int hook_mem_publish(void *object);
+#endif
 
 #endif

@@ -11,6 +11,7 @@
 #include <linux/vmalloc.h>
 #include <baselib.h>
 #include <kbtf.h>
+#include <predata.h>
 #include <linux/pid.h>
 #include <asm/current.h>
 #include <linux/security.h>
@@ -740,8 +741,140 @@ static void resolve_struct_btf(void)
     btf_set(&mm_struct_offset.pgd_offset, "mm_struct", "pgd");
 }
 
+/* The exact Linux 7.4 Axion images accepted by the experimental host gate
+ * carry complete, independently verified BTF. The legacy fabricated-current
+ * probes call setresuid before uid_cache_init, and may infer reversed
+ * cred/real_cred fields. Never fall back to those probes on this target. */
+static int resolve_axion29_struct_btf(void)
+{
+    if (!kp_btf_available() ||
+        kp_btf_type_size("task_struct") != 4736 ||
+        kp_btf_type_size("cred") != 184 ||
+        kp_btf_type_size("mm_struct") != 1280) {
+        log_boot("Axion BTF layout unavailable or incompatible; stop initialization\n");
+        return -1;
+    }
+
+    /* No statically initialized pointers: this runtime is relocated without
+     * ELF dynamic relocation. Materialize each name through PC-relative code.
+     * Keep validation separate from publication. */
+#define AX_CHECK(t, m, o) do { \
+        long actual = kp_btf_member_offset(t, #m); \
+        if (actual != (o)) { \
+            log_boot("Axion BTF mismatch: %s.%s got %ld expected %d\n", t, #m, actual, (o)); \
+            return -1; \
+        } \
+    } while (0)
+#define AX_TASK(m, o) AX_CHECK("task_struct", m, o)
+#define AX_CRED(m, o) AX_CHECK("cred", m, o)
+    AX_TASK(stack, 56);
+    AX_TASK(pid, 1920);
+    AX_TASK(tgid, 1924);
+    AX_TASK(real_cred, 2392);
+    AX_TASK(cred, 2400);
+    AX_TASK(comm, 2416);
+    AX_TASK(fs, 2464);
+    AX_TASK(files, 2472);
+    AX_TASK(seccomp, 2616);
+    AX_TASK(security, 3392);
+    AX_TASK(mm, 1792);
+    AX_TASK(active_mm, 1800);
+    AX_CRED(uid, 8);
+    AX_CRED(gid, 12);
+    AX_CRED(suid, 16);
+    AX_CRED(sgid, 20);
+    AX_CRED(euid, 24);
+    AX_CRED(egid, 28);
+    AX_CRED(fsuid, 32);
+    AX_CRED(fsgid, 36);
+    AX_CRED(securebits, 40);
+    AX_CRED(cap_inheritable, 48);
+    AX_CRED(cap_permitted, 56);
+    AX_CRED(cap_effective, 64);
+    AX_CRED(cap_bset, 72);
+    AX_CRED(cap_ambient, 80);
+    AX_CHECK("mm_struct", pgd, 104);
+#undef AX_TASK
+#undef AX_CRED
+#undef AX_CHECK
+
+    /* At rest_init the boot task is current. Confirm the static kernel
+     * objects and stack relationship without replacing current or credentials. */
+    uintptr_t task_addr = kallsyms_lookup_name("init_task");
+    uintptr_t cred_addr = kallsyms_lookup_name("init_cred");
+    uintptr_t mm_addr = kallsyms_lookup_name("init_mm");
+    uintptr_t stack_addr = kallsyms_lookup_name("init_thread_union");
+    uintptr_t sp_el0, sp;
+    asm volatile("mrs %0, sp_el0" : "=r"(sp_el0));
+    asm volatile("mov %0, sp" : "=r"(sp));
+    if (!task_addr || !cred_addr || !mm_addr || !stack_addr ||
+        sp_el0 != task_addr || (stack_addr & 0x3fff) ||
+        sp < stack_addr || sp - stack_addr >= 0x4000 ||
+        *(const uintptr_t *)(task_addr + 56) != stack_addr ||
+        *(const uintptr_t *)(task_addr + 2392) != cred_addr ||
+        *(const uintptr_t *)(task_addr + 2400) != cred_addr ||
+        *(const uintptr_t *)(task_addr + 1800) != mm_addr ||
+        kp_btf_member_offset("task_struct", "thread_info") != 0) {
+        log_boot("Axion BTF boot task validation failed; stop initialization\n");
+        return -1;
+    }
+
+    /* Direct PC-relative field stores; do not load destinations from
+     * a table of unrelocated link-time addresses. */
+#define AX_TASK(m, o) task_struct_offset.m##_offset = (o)
+#define AX_CRED(m, o) cred_offset.m##_offset = (o)
+    AX_TASK(stack, 56);
+    AX_TASK(pid, 1920);
+    AX_TASK(tgid, 1924);
+    AX_TASK(real_cred, 2392);
+    AX_TASK(cred, 2400);
+    AX_TASK(comm, 2416);
+    AX_TASK(fs, 2464);
+    AX_TASK(files, 2472);
+    AX_TASK(seccomp, 2616);
+    AX_TASK(security, 3392);
+    AX_TASK(mm, 1792);
+    AX_TASK(active_mm, 1800);
+    AX_CRED(uid, 8);
+    AX_CRED(gid, 12);
+    AX_CRED(suid, 16);
+    AX_CRED(sgid, 20);
+    AX_CRED(euid, 24);
+    AX_CRED(egid, 28);
+    AX_CRED(fsuid, 32);
+    AX_CRED(fsgid, 36);
+    AX_CRED(securebits, 40);
+    AX_CRED(cap_inheritable, 48);
+    AX_CRED(cap_permitted, 56);
+    AX_CRED(cap_effective, 64);
+    AX_CRED(cap_bset, 72);
+    AX_CRED(cap_ambient, 80);
+    mm_struct_offset.pgd_offset = 104;
+#undef AX_TASK
+#undef AX_CRED
+
+    init_task = (struct task_struct *)task_addr;
+    init_cred = (const struct cred *)cred_addr;
+    init_mm = (const struct mm_struct *)mm_addr;
+    sp_el0_is_current = 1;
+    sp_el0_is_thread_info = 0;
+    thread_info_in_task = 1;
+    thread_size = 0x4000;
+    stack_end_offset = 0;
+    stack_in_task_offset = task_struct_offset.stack_offset;
+    lib_memcpy(&full_cap, (const void *)(cred_addr + cred_offset.cap_effective_offset),
+               sizeof(full_cap));
+    log_boot("Axion BTF boot task and credential layout validated; no mutation probes\n");
+    return 0;
+}
+
 int resolve_struct()
 {
+    extern uint32_t kver;
+    if (kver == 0x70400 && setup_header &&
+        (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP))
+        return resolve_axion29_struct_btf();
+
     full_cap = CAP_FULL_SET;
 
     int err = 0;

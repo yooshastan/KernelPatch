@@ -130,11 +130,20 @@ $(X86_OBJDIR)/%.o: %.S
 	@mkdir -p $(dir $@)
 	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -o $@ $<
 
+# The freestanding hook allocator must not call libgcc outline atomics.
+# Keep acquire/release operations inline on ARM64; leave x86 flags untouched.
+base/hmem.o: CFLAGS += -mno-outline-atomics
+
 base/setup.o: ../version
 x86/setup.x86.o: ../version
 
 %.o: %.c
 	${CC} $(CFLAGS) $(INCLUDE) -c -O2 -o $@ $<
+
+# This early-boot section is copied into a fixed 4 KiB map region.
+# The assembly return context is independent of compiler frame layout.
+base/map.o: base/map.c base/memblock_abi.h
+	${CC} $(CFLAGS) $(INCLUDE) -c -Os -o $@ $<
 
 base/sha256.o: base/sha256.c
 	${CC} $(CFLAGS) $(INCLUDE) -c -O0 -o $@ $<

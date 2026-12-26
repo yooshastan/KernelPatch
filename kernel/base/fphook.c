@@ -9,6 +9,7 @@
 #include <pgtable.h>
 #include <hotpatch.h>
 #include "hmem.h"
+#include <kp_hook_slot.h>
 
 // transit0
 typedef uint64_t (*transit0_func_t)();
@@ -237,9 +238,12 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
         chain = (fp_hook_chain_t *)hook_mem_zalloc(fp_addr, FUNCTION_POINTER_CHAIN);
         if (!chain) return -HOOK_NO_MEM;
         chain->hook.fp_addr = fp_addr;
-        chain->hook.replace_addr = (uint64_t)chain->transit;
+        chain->hook.replace_addr = hook_mem_code_addr(chain, KP_HOOK_SLOT_TRANSIT, (uint64_t)chain->transit);
         err = hook_chain_prepare(chain->transit, argno);
-        if (err) return err;
+        if (err || hook_mem_publish(chain)) {
+            hook_mem_free(chain);
+            return err ? err : -HOOK_NO_MEM;
+        }
         flush_icache_all();
         fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
     }

@@ -1,0 +1,112 @@
+name: Experimental Linux 7.x offline checks
+on:
+  push:
+    branches: [linux-7x-compat]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-7x-offline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Install compiler dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake zlib1g-dev curl xz-utils
+      - name: Generate shared headers (upstream build procedure)
+        run: TARGET_COMPILE=placeholder make -C kernel hdr
+      - name: Build native host tools
+        run: |
+          cmake -S tools -B tools/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build tools/build --parallel 2
+      - name: Run independent validator regression tests
+        run: python3 -m unittest discover -s tools -p test_diagnose_place_relative.py -v
+      - name: Test BTF ABI classification
+        run: python3 -m unittest discover -s tools -p test_audit_memblock_abi.py -v
+      - name: Test native BTF reservation ABI detection
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tools/test_btf_reserve_abi.c -o /tmp/test_btf_reserve_abi
+          /tmp/test_btf_reserve_abi
+      - name: Test read-only runtime compatibility preflight
+        run: python3 -m unittest discover -s tools -p test_preflight_runtime_abi.py -v
+      - name: Test reservation adapters with mock callbacks
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tools/test_memblock_abi.c -o /tmp/test_memblock_abi
+          /tmp/test_memblock_abi
+      - name: Test virtual W+X acceptance auditor
+        run: python3 -m unittest discover -s tools -p test_audit_wx_logs.py -v
+      - name: Test external KPM extent bookkeeping
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_kpm_extent.c -o /tmp/test_kpm_extent
+          /tmp/test_kpm_extent
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -no-pie -iquote kernel/include tools/test_kpm_extent.c -o /tmp/test_kpm_extent_sanitized
+          /tmp/test_kpm_extent_sanitized
+      - name: Test KPM permission layout
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_kpm_layout.c -o /tmp/test_kpm_layout
+          /tmp/test_kpm_layout
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -no-pie -iquote kernel/include tools/test_kpm_layout.c -o /tmp/test_kpm_layout_sanitized
+          /tmp/test_kpm_layout_sanitized
+      - name: Test KPM image permission lifecycle
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_kpm_image.c -o /tmp/test_kpm_image
+          /tmp/test_kpm_image
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -no-pie -iquote kernel/include tools/test_kpm_image.c -o /tmp/test_kpm_image_sanitized
+          /tmp/test_kpm_image_sanitized
+      - name: Test ARM64 pool alias audit
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_arm64_pool_audit.c -o /tmp/test_arm64_pool_audit
+          /tmp/test_arm64_pool_audit
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -no-pie -iquote kernel/include tools/test_arm64_pool_audit.c -o /tmp/test_arm64_pool_audit_sanitized
+          /tmp/test_arm64_pool_audit_sanitized
+      - name: Test split hook slot geometry
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -iquote kernel/include tools/test_kp_hook_slot.c -o /tmp/test_kp_hook_slot
+          /tmp/test_kp_hook_slot
+      - name: Install upstream bare-metal ARM GNU toolchain
+        run: |
+          ARCHIVE=arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/$ARCHIVE" "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/$ARCHIVE"
+          tar -xJf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin" >> "$GITHUB_PATH"
+      - name: Compile ARM64 early-boot mapping object (no boot artifact)
+        run: |
+          make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 base/map.o
+          aarch64-none-elf-readelf -h kernel/base/map.o
+      - name: Link ARM64 Android runtime (linker layout checks, no payload publication)
+        run: |
+          make -C kernel TARGET_COMPILE=aarch64-none-elf- ANDROID=1 -j2 kpimg.elf
+          aarch64-none-elf-size -A kernel/kpimg.elf
+      - name: Verify linked ARM64 caller context
+        run: python3 tools/check_map_return.py kernel/kpimg.elf
+      - name: Check runtime capability on linked output (offline, no runtime publication)
+        run: |
+          aarch64-none-elf-objcopy -O binary -S kernel/kpimg.elf "$RUNNER_TEMP/kpimg-capability-test"
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test" > "$RUNNER_TEMP/kpimg-info"
+          grep -Fx 'memblock_reserve_abi=dual' "$RUNNER_TEMP/kpimg-info"
+          python3 - "$RUNNER_TEMP/kpimg-capability-test" <<'PY'
+          import sys, struct
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          data = bytearray(p.read_bytes())
+          assert data.startswith(b'KP1158')
+          flags = struct.unpack_from('<Q', data, 16)[0]
+          assert flags & 8 and not flags & 4
+          struct.pack_into('<Q', data, 16, flags & ~8)
+          p.with_suffix('.legacy').write_bytes(data)
+          struct.pack_into('<Q', data, 16, flags | 4)
+          p.with_suffix('.x86').write_bytes(data)
+          PY
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test.legacy" | grep -Fx 'memblock_reserve_abi=legacy'
+          tools/build/kptools -l -k "$RUNNER_TEMP/kpimg-capability-test.x86" | grep -Fx 'memblock_reserve_abi=legacy'
+      - name: Upload offline inspection tool
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-7x-kptools-diagnostic
+          path: |
+            tools/build/kptools
+            kernel/kpimg.elf

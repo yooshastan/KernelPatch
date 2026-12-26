@@ -6,6 +6,9 @@
 #include <uapi/asm-generic/errno.h>
 #include <pgtable.h>
 #include <kpmalloc.h>
+#include <kpm_layout.h>
+#include <axion_kpm_pool.h>
+#include <kp_spinlock.h>
 #include <kputils.h>
 #include <linux/err.h>
 #include <linux/string.h>
@@ -149,8 +152,46 @@ static unsigned long get_sh_size(struct load_info *info, const char *secname)
     return infosec->sh_entsize;
 }
 
-static void layout_sections(struct module *mod, struct load_info *info)
+/* Limit the new layout path to the experimental 4 KiB Linux 7.4 target.
+ * This is a layout check, not executable-memory permission enforcement. */
+static bool use_bounded_kpm_layout(void)
 {
+    return kver == VERSION(7, 4, 0) && page_size == KP_LAYOUT_PAGE;
+}
+
+static int bounded_layout_sections(struct module *mod, struct load_info *info)
+{
+    struct kp_layout layout = { 0 };
+    for (unsigned int i = 0; i < info->hdr->e_shnum; i++) {
+        Elf_Shdr *s = &info->sechdrs[i];
+        s->sh_entsize = ~0UL;
+        if ((s->sh_flags & SHF_ALLOC) &&
+            (i == 0 || i == info->index.sym || i == info->index.str ||
+             kp_layout_classify(s->sh_flags) < 0))
+            return -ENOEXEC;
+    }
+    for (unsigned int cls = KP_LAYOUT_RX; cls <= KP_LAYOUT_RW; cls++) {
+        for (unsigned int i = 1; i < info->hdr->e_shnum; i++) {
+            Elf_Shdr *s = &info->sechdrs[i];
+            unsigned long long off;
+            if (!(s->sh_flags & SHF_ALLOC) ||
+                kp_layout_classify(s->sh_flags) != (int)cls)
+                continue;
+            if (kp_layout_add(&layout, cls, s->sh_size, s->sh_addralign, &off))
+                return -ENOEXEC;
+            s->sh_entsize = off;
+        }
+    }
+    if (kp_layout_finish(&layout)) return -ENOEXEC;
+    mod->size = layout.cursor;
+    mod->text_size = layout.rx_end;
+    mod->ro_size = layout.ro_end;
+    return 0;
+}
+
+static int layout_sections(struct module *mod, struct load_info *info)
+{
+    if (use_bounded_kpm_layout()) return bounded_layout_sections(mod, info);
     static unsigned long const masks[][2] = {
         /* NOTE: all executable code must be the first section in this array; otherwise modify the text_size finder in the two loops below */
         { SHF_EXECINSTR | SHF_ALLOC, ARCH_SHF_SMALL },
@@ -187,6 +228,7 @@ static void layout_sections(struct module *mod, struct load_info *info)
             break;
         }
     }
+    return 0;
 }
 
 static bool is_core_symbol(const Elf_Sym *src, const Elf_Shdr *sechdrs, unsigned int shnum)
@@ -258,9 +300,55 @@ static int apply_relocations(struct module *mod, const struct load_info *info)
     return rc;
 }
 
-// todo: free .strtab and .symtab after relocation
-static void layout_symtab(struct module *mod, struct load_info *info)
+/* Bound the appended symbol tables too: checking only the allocatable
+ * sections would still leave unchecked additions after the page layout.
+ * Preserve the existing scratch layout and the legacy symbol ABI. */
+static int bounded_layout_symtab(struct module *mod, struct load_info *info)
 {
+    Elf_Shdr *symsect = info->sechdrs + info->index.sym;
+    Elf_Shdr *strsect = info->sechdrs + info->index.str;
+    struct kp_layout p = { .cursor = mod->size, .rx_end = mod->text_size,
+                           .ro_end = mod->ro_size, .phase = KP_LAYOUT_RW };
+    unsigned long long symoff, scratchoff, stroff, tableoff;
+    unsigned long long ndst = 0, strbytes = 1;
+    const Elf_Sym *src = (const void *)((const char *)info->hdr + symsect->sh_offset);
+    if (!symsect->sh_size || symsect->sh_size > KP_LAYOUT_LIMIT ||
+        symsect->sh_size % sizeof(*src) || !strsect->sh_size ||
+        strsect->sh_size > KP_LAYOUT_LIMIT || strsect->sh_type != SHT_STRTAB)
+        return -ENOEXEC;
+    for (unsigned long long i = 0; i < symsect->sh_size / sizeof(*src); i++) {
+        unsigned long long n = src[i].st_name;
+        unsigned long long start = n;
+        if (n >= strsect->sh_size) return -ENOEXEC;
+        while (n < strsect->sh_size && info->strtab[n]) n++;
+        if (n == strsect->sh_size) return -ENOEXEC;
+        if (i == 0 || is_core_symbol(src + i, info->sechdrs, info->hdr->e_shnum)) {
+            unsigned long long bytes = n - start + 1;
+            if (bytes > KP_LAYOUT_LIMIT - strbytes) return -ENOEXEC;
+            strbytes += bytes;
+            ndst++;
+        }
+    }
+    if (kp_layout_add(&p, KP_LAYOUT_RW, symsect->sh_size, symsect->sh_addralign, &symoff) ||
+        kp_layout_add(&p, KP_LAYOUT_RW, ndst * sizeof(*src), symsect->sh_addralign, &scratchoff) ||
+        kp_layout_add(&p, KP_LAYOUT_RW, strbytes, 1, &stroff) ||
+        kp_layout_add(&p, KP_LAYOUT_RW, strsect->sh_size, strsect->sh_addralign, &tableoff) ||
+        kp_layout_finish(&p))
+        return -ENOEXEC;
+    symsect->sh_flags |= SHF_ALLOC;
+    symsect->sh_entsize = symoff;
+    strsect->sh_flags |= SHF_ALLOC;
+    strsect->sh_entsize = tableoff;
+    info->symoffs = scratchoff;
+    info->stroffs = stroff;
+    mod->size = p.cursor;
+    return 0;
+}
+
+// todo: free .strtab and .symtab after relocation
+static int layout_symtab(struct module *mod, struct load_info *info)
+{
+    if (use_bounded_kpm_layout()) return bounded_layout_symtab(mod, info);
     Elf_Shdr *symsect = info->sechdrs + info->index.sym;
     Elf_Shdr *strsect = info->sechdrs + info->index.str;
     const Elf_Sym *src;
@@ -291,6 +379,7 @@ static void layout_symtab(struct module *mod, struct load_info *info)
     /* Put string table section at end of module. */
     strsect->sh_flags |= SHF_ALLOC;
     strsect->sh_entsize = get_offset(mod, &mod->size, strsect, info->index.str);
+    return 0;
 }
 
 static int rewrite_section_headers(struct load_info *info)
@@ -307,15 +396,100 @@ static int rewrite_section_headers(struct load_info *info)
     return 0;
 }
 
+/* Only the exact experimental Axion target uses this out-of-line allocator.
+ * Pool metadata is in the KP data segment; no executable-page allocator
+ * headers. Serialize permission transitions, not arbitrary module callbacks. */
+static struct kp_extent_pool axion_images;
+static spinlock_t axion_image_lock;
+
+static int axion_image_protect(void *ctx, unsigned int first, unsigned int count,
+                               enum kp_image_prot prot)
+{
+    (void)ctx;
+    return kp_axion_pool_protect(first, count, prot);
+}
+static int axion_image_zero(void *ctx, unsigned int first, unsigned int count)
+{
+    (void)ctx;
+    memset((void *)(_kp_rox_start + (uint64_t)first * KP_LAYOUT_PAGE), 0,
+           (unsigned long)count * KP_LAYOUT_PAGE);
+    return 0;
+}
+static int axion_image_sync(void *ctx, unsigned int first, unsigned int count)
+{
+    (void)ctx;
+    __flush_dcache_area((void *)(_kp_rox_start + (uint64_t)first * KP_LAYOUT_PAGE),
+                       (unsigned long)count * KP_LAYOUT_PAGE);
+    flush_icache_all();
+    return 0;
+}
+static const struct kp_image_ops axion_image_ops = {
+    axion_image_protect, axion_image_zero, axion_image_sync
+};
+
+static struct kp_layout module_image_layout(const struct module *mod)
+{
+    return (struct kp_layout){ .cursor = mod->size, .rx_end = mod->text_size,
+        .ro_end = mod->ro_size, .phase = KP_LAYOUT_RW, .finished = 1 };
+}
+
+static int stage_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) {
+        mod->start = kp_malloc_exec(mod->size);
+        return mod->start ? 0 : -ENOMEM;
+    }
+    if (!kp_axion_pool_ready()) return -EOPNOTSUPP;
+    struct kp_layout layout = module_image_layout(mod);
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    int rc = kp_image_stage(&axion_images, &layout, &axion_image_ops, 0,
+                            &mod->image_extent);
+    if (!rc)
+        mod->start = (void *)(_kp_rox_start + (uint64_t)mod->image_extent.first * KP_LAYOUT_PAGE);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    return rc ? -ENOMEM : 0;
+}
+
+static int seal_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) return 0;
+    struct kp_layout layout = module_image_layout(mod);
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    int rc = kp_image_seal(&axion_images, mod->image_extent, &layout, &axion_image_ops, 0);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    return rc ? -ENOEXEC : 0;
+}
+
+/* Once module callbacks may have run, generic hook/worker quiescence is
+ * not established by the existing list RCU grace period. Retain the
+ * module and its extent until reboot instead of recycling live code. */
+static int release_module_image(struct module *mod)
+{
+    if (!kp_axion_pool_required()) {
+        if (mod->start) kp_free_exec(mod->start);
+        return 0;
+    }
+    if (!mod->image_extent.id) return 0;
+    unsigned long flags = kp_private_spin_lock(&axion_image_lock);
+    if (!kp_extent_valid(&axion_images, mod->image_extent, KP_EXTENT_RETIRED))
+        kp_extent_retire(&axion_images, mod->image_extent);
+    int rc = 0;
+    if (!mod->image_exposed)
+        rc = kp_image_reclaim(&axion_images, &mod->image_extent, &axion_image_ops, 0);
+    kp_private_spin_unlock(&axion_image_lock, flags);
+    if (mod->image_exposed || rc)
+        logkfi("Axion KPM extent retained until reboot (exposed=%d, reclaim=%d)\n",
+                mod->image_exposed, rc);
+    return mod->image_exposed;
+}
+
 static int move_module(struct module *mod, struct load_info *info)
 {
     // todo:
     logki("alloc module size: %llx\n", mod->size);
-    mod->start = kp_malloc_exec(mod->size);
-    if (!mod->start) {
-        return -ENOMEM;
-    }
-    memset(mod->start, 0, mod->size);
+    int rc = stage_module_image(mod);
+    if (rc) return rc;
+    if (!kp_axion_pool_required()) memset(mod->start, 0, mod->size);
 
     /* Transfer each section which specifies SHF_ALLOC */
     logkd("final section addresses:\n");
@@ -430,7 +604,7 @@ static int setup_load_info(struct load_info *info)
 
 static int elf_header_check(struct load_info *info)
 {
-    if (info->len <= sizeof(*(info->hdr))) {
+    if (!info->hdr || info->len <= sizeof(*(info->hdr))) {
         set_load_error(info, "ELF header is truncated");
         return -ENOEXEC;
     }
@@ -442,6 +616,41 @@ static int elf_header_check(struct load_info *info)
     if (info->hdr->e_shoff >= info->len || (info->hdr->e_shnum * sizeof(Elf_Shdr) > info->len - info->hdr->e_shoff)) {
         set_load_error(info, "ELF section headers are invalid");
         return -ENOEXEC;
+    }
+    /* Before setup_load_info dereferences names and symbol-table links,
+     * reject invalid offsets on the new target. This is not a full ELF audit. */
+    if (use_bounded_kpm_layout()) {
+        const Elf_Ehdr *h = info->hdr;
+        if (h->e_ident[EI_CLASS] != ELFCLASS64 || h->e_ident[EI_DATA] != ELFDATA2LSB ||
+            !h->e_shnum || !h->e_shstrndx || h->e_shstrndx >= h->e_shnum ||
+            h->e_shoff < sizeof(*h) || (h->e_shoff & 7)) {
+            set_load_error(info, "invalid ELF section table or format");
+            return -ENOEXEC;
+        }
+        const Elf_Shdr *sections = (const void *)((const char *)h + h->e_shoff);
+        const Elf_Shdr *names = sections + h->e_shstrndx;
+        if (names->sh_type != SHT_STRTAB || !names->sh_size ||
+            names->sh_offset > info->len || names->sh_size > info->len - names->sh_offset) {
+            set_load_error(info, "invalid ELF section-name table");
+            return -ENOEXEC;
+        }
+        const char *strings = (const char *)h + names->sh_offset;
+        if (strings[names->sh_size - 1]) {
+            set_load_error(info, "unterminated ELF section-name table");
+            return -ENOEXEC;
+        }
+        for (unsigned int i = 1; i < h->e_shnum; i++) {
+            const Elf_Shdr *s = sections + i;
+            if (s->sh_name >= names->sh_size ||
+                (s->sh_type != SHT_NOBITS &&
+                 (s->sh_offset > info->len || s->sh_size > info->len - s->sh_offset)) ||
+                (s->sh_type == SHT_SYMTAB &&
+                 (!s->sh_link || s->sh_link >= h->e_shnum ||
+                  sections[s->sh_link].sh_type != SHT_STRTAB || (s->sh_offset & 7)))) {
+                set_load_error(info, "invalid ELF section range or symbol link");
+                return -ENOEXEC;
+            }
+        }
     }
     return 0;
 }
@@ -456,6 +665,11 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
     struct load_info *info = &load_info;
     long rc = 0;
 
+    if (len <= 0) {
+        rc = -ENOEXEC;
+        set_load_error(info, "invalid module length");
+        goto out;
+    }
     if ((rc = elf_header_check(info))) goto out;
     if ((rc = setup_load_info(info))) goto out;
 
@@ -486,8 +700,10 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
         strcpy(mod->args, args);
     }
 
-    layout_sections(mod, info);
-    layout_symtab(mod, info);
+    if ((rc = layout_sections(mod, info)) || (rc = layout_symtab(mod, info))) {
+        set_load_error(info, "invalid or oversized module memory layout");
+        goto free;
+    }
 
     if ((rc = move_module(mod, info))) {
         set_load_error(info, "allocate executable module memory failed");
@@ -499,8 +715,13 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
         goto free;
     }
 
+    if ((rc = seal_module_image(mod))) {
+        set_load_error(info, "module permission sealing failed");
+        goto free;
+    }
     flush_icache_all();
 
+    mod->image_exposed = 1;
     rc = (*mod->init)(mod->args, event, reserved);
 
     if (!rc) {
@@ -514,8 +735,8 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
     }
 
 free:
+    if (release_module_image(mod)) goto out;
     if (mod->args) kvfree(mod->args);
-    kp_free_exec(mod->start);
 free1:
     kvfree(mod);
 out:
@@ -547,10 +768,11 @@ long unload_module(const char *name, void *__user reserved)
     /* Drain readers that found mod before it was unlinked, then free. */
     synchronize_rcu();
 
-    if (mod->args) kvfree(mod->args);
-    if (mod->ctl_args) kvfree(mod->ctl_args);
-    kp_free_exec(mod->start);
-    kvfree(mod);
+    if (!release_module_image(mod)) {
+        if (mod->args) kvfree(mod->args);
+        if (mod->ctl_args) kvfree(mod->ctl_args);
+        kvfree(mod);
+    }
     logkfi("name: %s, rc: %ld\n", name, rc);
     return rc;
 }
@@ -794,4 +1016,5 @@ void module_init()
 {
     INIT_LIST_HEAD(&modules.list);
     spin_lock_init(&module_lock);
+    spin_lock_init(&axion_image_lock);
 }

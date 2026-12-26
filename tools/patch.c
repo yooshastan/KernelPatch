@@ -16,6 +16,8 @@
 #include <stddef.h>
 
 #include "kallsym.h"
+#include "btf_reserve_abi.h"
+#include "../kernel/base/memblock_abi.h"
 #include "bootimg.h"
 #include "patch.h"
 #include "kallsym.h"
@@ -264,6 +266,8 @@ void print_preset_info(preset_t *preset)
     fprintf(stdout, "compile_time=%s\n", header->compile_time);
     fprintf(stdout, "config=%s,%s\n", is_android ? "android" : "linux", is_debug ? "debug" : "release");
     fprintf(stdout, "arch=%s\n", is_x86_64 ? "x86_64" : "arm64");
+    fprintf(stdout, "memblock_reserve_abi=%s\n",
+            !is_x86_64 && (header->config_flags & CONFIG_FLAG_MEMBLOCK_RESERVE_ABI) ? "dual" : "legacy");
     fprintf(stdout, "superkey=%.*s\n", SUPER_KEY_LEN,
             show_secrets ? (const char *)setup->superkey : "<redacted>");
 
@@ -607,6 +611,99 @@ static int patch_update_x86(const char *kimg_path, const char *kpimg_path, const
     return rc;
 }
 
+/* This is a read-only selection result, not permission to generate a boot image. */
+static enum kp_btf_reserve_abi inspect_reservation_abi(kallsym_t *info, char *img, int len)
+{
+    size_t start = 0, bytes = 0;
+    if (info->is_be || find_btf_blob(img, len, &start, &bytes))
+        return KP_BTF_UNKNOWN;
+    enum kp_btf_reserve_abi abi = kp_btf_reserve((const unsigned char *)img + start, bytes);
+    const char *name = abi == KP_BTF_LEGACY ? "memblock_reserve" :
+                       abi == KP_BTF_MODERN ? "__memblock_reserve" : NULL;
+    if (!name) return KP_BTF_UNKNOWN;
+    int off = get_symbol_offset(info, img, (char *)name);
+    if (off <= 0 || off % 4 || off > len - 4) return KP_BTF_UNKNOWN;
+    return abi;
+}
+
+static void log_reservation_abi(kallsym_t *info, char *img, int len)
+{
+    enum kp_btf_reserve_abi abi = inspect_reservation_abi(info, img, len);
+    tools_logi("native reservation ABI (inspection only): %s\n",
+               abi == KP_BTF_LEGACY ? "legacy" :
+               abi == KP_BTF_MODERN ? "modern" : "unverified");
+}
+
+/* Exact-image development gate, never a generic Linux 7.x opt-in.
+ * The known firmware was independently decoded, disassembled and BTF-checked.
+ * A matching image/runtime still needs a real-device boot test. */
+static bool axion29_verified_target(kallsym_t *info, char *img, int len)
+{
+    static const BYTE expected[32] = {
+        0xb8,0x22,0x1c,0x2f,0xa4,0xfc,0x66,0x3c,
+        0x36,0x15,0x67,0xad,0xfa,0xc5,0xa3,0x9e,
+        0xf7,0x42,0x79,0x5d,0x7c,0xea,0x4c,0xd5,
+        0xcd,0x6e,0xeb,0xfd,0x86,0x12,0x03,0x55
+    };
+    /* Original 2026-11-26 beta: independently matched executable and
+     * early-init regions, symbol offsets, BTF ABI and image geometry. */
+    static const BYTE expected_beta[32] = {
+        0xa0,0x49,0x65,0x80,0x1e,0xcc,0x94,0x5b,
+        0x6f,0x5e,0x69,0x6d,0xf9,0xbf,0xad,0x33,
+        0x60,0x42,0x33,0xd6,0x04,0x48,0x7c,0x6a,
+        0x72,0xeb,0x89,0x12,0x77,0x2b,0xda,0x35
+    };
+    if (len != 45033984 || !info->has_place_relative || info->is_be ||
+        is_be() || info->version.major != 7 || info->version.minor != 4 ||
+        info->version.patch != 0) return false;
+    SHA256_CTX ctx;
+    BYTE hash[32];
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const BYTE *)img, len);
+    sha256_final(&ctx, hash);
+    if ((memcmp(hash, expected, sizeof(hash)) &&
+         memcmp(hash, expected_beta, sizeof(hash))) ||
+        inspect_reservation_abi(info, img, len) != KP_BTF_MODERN) return false;
+    static const struct { const char *name; int offset; } symbols[] = {
+        {"__memblock_reserve", 0x00498884},
+        {"memblock_phys_free", 0x004986ec},
+        {"memblock_mark_nomap", 0x00498c6c},
+        {"memblock_phys_alloc_try_nid", 0x023c85d4},
+        {"memstart_addr", 0x01b93a88},
+        {"paging_init", 0x023ac638},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(symbols); ++i)
+        if (get_symbol_offset(info, img, (char *)symbols[i].name) != symbols[i].offset)
+            return false;
+    uint64_t memstart;
+    memcpy(&memstart, img + 0x01b93a88, sizeof(memstart));
+    return memstart == UINT64_MAX;
+}
+
+static bool axion29_payload_capable(const char *img, int len)
+{
+    char magic[MAGIC_LEN] = KP_MAGIC;
+    if (len < (int)sizeof(preset_t) || memcmp(img, magic, MAGIC_LEN)) return false;
+    const preset_t *preset = (const preset_t *)img;
+    uint64_t flags = preset->header.config_flags;
+    const uint64_t required = CONFIG_ANDROID | CONFIG_FLAG_MEMBLOCK_RESERVE_ABI |
+                              CONFIG_FLAG_AXION29_MAP;
+    return (flags & required) == required && !(flags & CONFIG_FLAG_X86_64);
+}
+
+static void axion29_map_contract(map_symbol_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->memblock_reserve_relo = 0x00498884;
+    s->memblock_free_relo = 0x004986ec;
+    s->memblock_mark_nomap_relo = 0x00498c6c;
+    s->memblock_phys_alloc_relo = 0x023c85d4;
+    s->memblock_phys_alloc_type = MAP_SYM_MEMBLOCK_PHYS_ALLOC_TRY_NID;
+    /* With the explicit flag this field holds a data-symbol offset. */
+    s->memblock_virt_alloc_relo = 0x01b93a88;
+    s->memblock_virt_alloc_type = KP_MAP_RESERVE_ABI_MODERN | KP_MAP_LINEAR_FROM_MEMSTART;
+}
+
 int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path, const char *superkey,
                          bool root_key, const char **additional, extra_config_t *extra_configs,
                          int extra_config_num, char **out_kimg, int *out_kimg_len)
@@ -640,7 +737,24 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     find_linux_banner(&kallsym, kallsym_kimg, pimg.ori_kimg_len, &kver);
     bool is_gki = kver >= 330240;  // 5.10
     tools_logi("is_gki: %s\n", is_gki ? "true" : "false");
-    if (kver > 395008) {
+    if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
+        tools_loge_exit("analyze_kallsym_info error\n");
+    }
+    bool experimental_axion29 = false;
+    if (kallsym.has_place_relative) {
+        log_reservation_abi(&kallsym, kallsym_kimg, pimg.ori_kimg_len);
+        const char *opt = getenv("KP_AXION29_OFFLINE_TEST");
+        if (!opt || strcmp(opt, "1") || pimg.preset || extra_config_num ||
+            (additional && additional[0]) || !superkey || !superkey[0] ||
+            strlen(superkey) >= SUPER_KEY_LEN || kinfo->page_shift != 12 ||
+            kinfo->kernel_size != 0x2b90000 ||
+            !axion29_verified_target(&kallsym, kallsym_kimg, pimg.ori_kimg_len))
+            tools_loge_exit("place-relative kallsyms: patching disabled outside exact Axion 2.9 offline experiment\n");
+        experimental_axion29 = true;
+        tools_logw("Axion 2.9 offline experimental generation; boot execution UNQUALIFIED\n");
+    }
+
+    if (!experimental_axion29 && kver > 395008) {
         if(disable_pi_map(kernel_file.kimg, kernel_file.kimg_len))   //395008= (6<<16)+(7<<8)
         {
             tools_logi("kernel have patched or not found\n");
@@ -649,10 +763,6 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
         }
 
 
-    }
-
-    if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
-        tools_loge_exit("analyze_kallsym_info error\n");
     }
 
     // locate the kernel's own IKCONFIG gzip blob; runtime puff-inflates it
@@ -677,6 +787,8 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     char *kpimg = NULL;
     int kpimg_len = 0;
     read_file_align(kpimg_path, &kpimg, &kpimg_len, 0x10);
+    if (experimental_axion29 && !axion29_payload_capable(kpimg, kpimg_len))
+        tools_loge_exit("Axion 2.9 experimental generation requires matched ARM64 Android mapping runtime\n");
 
     // extra
     int extra_size = 0;
@@ -873,7 +985,10 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     }
 
     // map symbol
-    fillin_map_symbol(&kallsym, kallsym_kimg, &setup->map_symbol, kinfo->is_be);
+    if (experimental_axion29)
+        axion29_map_contract(&setup->map_symbol);
+    else
+        fillin_map_symbol(&kallsym, kallsym_kimg, &setup->map_symbol, kinfo->is_be);
 
     // header backup
     memcpy(setup->header_backup, kallsym_kimg, sizeof(setup->header_backup));
@@ -1103,7 +1218,38 @@ int reset_key(const char *kimg_path, const char *out_path, const char *superkey)
     return 0;
 }
 
-int dump_kallsym(const char *kimg_path)
+/* Compare the selected kernel ABI to the linked runtime header only.
+ * A matching header does not establish that early boot execution is safe. */
+static int inspect_runtime_pair(kallsym_t *info, char *img, int len, const char *path)
+{
+    char *payload = NULL;
+    int bytes = 0;
+    read_file(path, &payload, &bytes);
+    char magic[MAGIC_LEN] = KP_MAGIC;
+    int result = -1;
+    if (bytes < (int)sizeof(preset_t) || memcmp(payload, magic, MAGIC_LEN)) {
+        tools_loge("runtime pair: invalid payload header\n");
+        goto out;
+    }
+    const preset_t *preset = (const preset_t *)payload;
+    uint64_t flags = preset->header.config_flags;
+    enum kp_btf_reserve_abi abi = inspect_reservation_abi(info, img, len);
+    if (!(flags & CONFIG_ANDROID) || (flags & CONFIG_FLAG_X86_64) ||
+        abi == KP_BTF_UNKNOWN ||
+        (abi == KP_BTF_MODERN && !(flags & CONFIG_FLAG_MEMBLOCK_RESERVE_ABI))) {
+        tools_loge("runtime pair: unsupported architecture or reservation ABI\n");
+        goto out;
+    }
+    tools_logi("runtime pair: %s reservation ABI matched (inspection only)\n",
+               abi == KP_BTF_MODERN ? "modern" : "legacy");
+    tools_logi("runtime pair: boot execution unqualified; no patch authorized\n");
+    result = 0;
+out:
+    free(payload);
+    return result;
+}
+
+int dump_kallsym(const char *kimg_path, const char *kpimg_path)
 {
     if (!kimg_path) tools_loge_exit("empty kernel image\n");
     set_log_enable(true);
@@ -1114,6 +1260,10 @@ int dump_kallsym(const char *kimg_path)
     bool bzimage = is_x86_bzimage(probe, probe_len);
     free(probe);
     if (bzimage) {
+        if (kpimg_path) {
+            tools_loge("runtime pair inspection is ARM64-only\n");
+            return -1;
+        }
         x86_bzimage_t image;
         if (load_x86_bzimage(kimg_path, &image)) {
             fprintf(stderr, "load x86 bzImage error\n");
@@ -1140,10 +1290,12 @@ int dump_kallsym(const char *kimg_path)
         fprintf(stdout, "analyze_kallsym_info error\n");
         return -1;
     }
+    log_reservation_abi(&kallsym, kernel_file.kimg, kernel_file.kimg_len);
+    int pair_rc = kpimg_path ? inspect_runtime_pair(&kallsym, kernel_file.kimg, kernel_file.kimg_len, kpimg_path) : 0;
     dump_all_symbols(&kallsym, kernel_file.kimg);
     set_log_enable(false);
     free_kernel_file(&kernel_file);
-    return 0;
+    return pair_rc;
 }
 int dump_ikconfig(const char *kimg_path)
 {

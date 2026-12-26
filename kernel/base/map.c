@@ -4,10 +4,10 @@
  */
 
 #include "setup.h"
+#include "memblock_abi.h"
 #define NUMA_NO_NODE (-1)
 
 typedef uint64_t phys_addr_t;
-typedef int (*memblock_reserve_f)(phys_addr_t base, phys_addr_t size);
 typedef phys_addr_t (*memblock_phys_alloc_try_nid_f)(phys_addr_t size, phys_addr_t align, int nid);
 typedef void *(*memblock_virt_alloc_try_nid_f)(phys_addr_t size, phys_addr_t align, phys_addr_t min_addr,
                                                phys_addr_t max_addr, int nid);
@@ -137,7 +137,18 @@ static __noinline void mem_proc(map_data_t *data)
     data->page_shift = page_shift;
 
     // linear
-    if (data->map_symbol.memblock_virt_alloc_relo) {
+    if (data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART) {
+        /* This flag has no host-side producer yet. The payload must be
+         * paired with a verified initialized memstart_addr data symbol.
+         * The address is relocated by the same offset mechanism as before,
+         * but must never be called as an allocator in this mode. */
+        uint64_t addr = data->map_symbol.memblock_virt_alloc_relo;
+        if (data->map_symbol.memblock_phys_alloc_type != MAP_SYM_MEMBLOCK_PHYS_ALLOC_TRY_NID ||
+            !addr || !kp_direct_map_offset39(va1_bits, page_shift,
+                                             *(const uint64_t *)addr,
+                                             &data->linear_voffset))
+            __builtin_trap();
+    } else if (data->map_symbol.memblock_virt_alloc_relo) {
         uint64_t detect_phys = map_phys_alloc(data, 0, 0x10);
         uint64_t detect_virt = (uint64_t)((memblock_virt_alloc_try_nid_f)data->map_symbol.memblock_virt_alloc_relo)(
             0, 0x10, detect_phys, detect_phys, NUMA_NO_NODE);
@@ -155,6 +166,7 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
     uint64_t page_level = (va_bits - 4) / (page_shift - 3);
     uint64_t pxd_bits = page_shift - 3;
     uint64_t pxd_ptrs = 1u << pxd_bits;
+    int strict = !!(data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART);
 
     uint64_t ttbr1_el1;
     asm volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1_el1));
@@ -177,6 +189,11 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
 
         uint64_t pxd_desc = *((uint64_t *)pxd_entry_va);
 
+        /* In the experimental path a lookup must never create a mapping,
+         * and a new page must not overwrite an existing leaf or block. */
+        if (strict && (((pxd_desc & 3) == 2) || (!pa && !(pxd_desc & 3)) ||
+                       (pa && ((pxd_desc & 3) == 1 || (lv == 3 && (pxd_desc & 3))))))
+            __builtin_trap();
         if ((pxd_desc & 0b11) == 0b11) { // table
             pxd_pa = pxd_desc & (((1ul << (48 - page_shift)) - 1) << page_shift);
         } else if ((pxd_desc & 0b11) == 0b01) { // block
@@ -187,18 +204,23 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
         } else { // invalid, alloc
             if (lv != 3) {
                 pxd_pa = map_phys_alloc(data, page_size, page_size);
+                if (strict && (!pxd_pa || (pxd_pa & (page_size - 1)) || pxd_pa >= (1ull << 48))) __builtin_trap();
                 alloc_flag = 1;
                 pxd_desc = pxd_pa | 0x3;
             } else {
                 pxd_pa = pa;
                 pxd_desc = (pxd_pa) | attr_prot;
             }
-            *((uint64_t *)pxd_entry_va) = pxd_desc;
+            if (!strict || !alloc_flag) *((uint64_t *)pxd_entry_va) = pxd_desc;
         }
         pxd_va = phys_to_lm(data, pxd_pa);
         if (alloc_flag) {
             for (uint64_t i = pxd_va; i < pxd_va + page_size; i += 8) {
                 *(uint64_t *)i = 0;
+            }
+            if (strict) {
+                asm volatile("dsb ishst" : : : "memory");
+                *((uint64_t *)pxd_entry_va) = pxd_desc;
             }
         }
         if (block_flag) {
@@ -470,7 +492,7 @@ static uint64_t install_kp_linear(map_data_t *data, scratch_t *sc)
     return 0;
 }
 
-void __noinline _paging_init()
+void __attribute__((noreturn)) __noinline map_paging_init(const uint64_t *return_frame)
 {
 	map_data_t buf;
 	map_data_t *data = &buf;
@@ -493,12 +515,23 @@ void __noinline _paging_init()
     uint64_t all_size = data->start_size + align_extra_size + data->alloc_size;
 
     // reserve old start
-    ((memblock_reserve_f)data->map_symbol.memblock_reserve_relo)(old_start_pa, reserve_size);
+    int strict = !!(data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART);
+    int reserve_rc = kp_reserve_dispatch(data->map_symbol.memblock_virt_alloc_type,
+                        (uintptr_t)data->map_symbol.memblock_reserve_relo,
+                        old_start_pa, reserve_size);
+    if (strict && reserve_rc) __builtin_trap();
     // alloc
     uint64_t start_pa = map_phys_alloc(data, all_size, page_size);
+    if (strict && (!start_pa || (start_pa & (page_size - 1)) ||
+                   start_pa >= (1ull << 48) || all_size > (1ull << 48) - start_pa))
+        __builtin_trap();
     // mark all size nomap
-    if (data->map_symbol.memblock_mark_nomap_relo)
-        ((memblock_mark_nomap_f)(data->map_symbol.memblock_mark_nomap_relo))(start_pa, all_size);
+    if (data->map_symbol.memblock_mark_nomap_relo) {
+        int rc = ((memblock_mark_nomap_f)(data->map_symbol.memblock_mark_nomap_relo))(start_pa, all_size);
+        if (strict && rc) __builtin_trap();
+    } else if (strict) {
+        __builtin_trap();
+    }
 
     // paging_init
     uint64_t paging_init_va = data->paging_init_relo;
@@ -519,6 +552,7 @@ void __noinline _paging_init()
     uint32_t kmajor = (kv >> 24) & 0xFF;
     int new_era = kmajor > 5;
     int have_scratch = new_era && scratch_prep(data, &sc) == 0;
+    if (strict && !have_scratch) __builtin_trap();
     if (have_scratch) {
         scratch_activate(data, &sc);
         // kernel >= 6.15 maps kernel text read-only, so restore the hooked
@@ -540,7 +574,7 @@ void __noinline _paging_init()
         // re-prep on the post-paging_init tables (TTBR1 may have changed)
         have_scratch = scratch_prep(data, &sc) == 0;
     }
-    if (have_scratch) {
+    if (have_scratch && !(data->map_symbol.memblock_virt_alloc_type & KP_MAP_LINEAR_FROM_MEMSTART)) {
         // the linear map only exists from here on (paging_init created it);
         // re-derive linear_voffset from the real page tables if possible
         scratch_activate(data, &sc);
@@ -594,5 +628,7 @@ void __noinline _paging_init()
     ((memblock_free_f)data->map_symbol.memblock_free_relo)(old_start_pa, reserve_size);
 
     // start
-    ((start_f)start_va)(data->kimage_voffset, data->linear_voffset);
+    ((start_f)start_va)(data->kimage_voffset, data->linear_voffset, return_frame);
+    /* The map anchor may have been restored; a return is not valid. */
+    __builtin_trap();
 }

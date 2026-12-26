@@ -21,6 +21,9 @@
 #include "hmem.h"
 #include "setup.h"
 #include "symbol_lookup_scan.h"
+#include <arm64_pool_audit.h>
+#include <axion_kpm_pool.h>
+#include <kp_hook_slot.h>
 
 #define bits(n, high, low) (((n) << (63u - (high))) >> (63u - (high) + (low)))
 #define align_floor(x, align) ((uint64_t)(x) & ~((uint64_t)(align) - 1))
@@ -396,6 +399,176 @@ uint64_t pgtable_phys(uint64_t pgd, uint64_t va)
 }
 KP_EXPORT_SYMBOL(pgtable_phys);
 
+/* The exact experimental Axion 7.4 images have 4 KiB page mappings.
+ * Alignment padding contains no live objects and never needs execution or
+ * writes. Validate every leaf before modifying the gap; do not touch a
+ * block mapping or a contiguous PTE group. This is not pool-wide W^X. */
+static void protect_axion_padding(uint64_t start, uint64_t end)
+{
+    if (end < start || (start & (page_size - 1)) || (end & (page_size - 1)))
+        __builtin_trap();
+    for (uint64_t i = start; i < end; i += page_size) {
+        uint64_t *pte = pgtable_entry_kernel(i);
+        if (!pte || (*pte & PTE_TYPE_MASK) != PTE_TYPE_PAGE ||
+            (*pte & PTE_CONT) ||
+            pgtable_phys_kernel(i) != kp_kimg_to_phys(i))
+            __builtin_trap();
+    }
+    for (uint64_t i = start; i < end; i += page_size) {
+        uint64_t *pte = pgtable_entry_kernel(i);
+        *pte = (*pte | PTE_RDONLY | PTE_PXN | PTE_UXN) & ~PTE_DBM;
+    }
+    flush_tlb_kernel_range(start, end);
+}
+
+/* Read-only diagnostic for the exact experimental Axion target. Do not
+ * change mappings, split blocks or treat missing aliases as permission proof. */
+static unsigned int audit_axion_mapping(uint64_t va, uint64_t expected_pa)
+{
+    uint64_t *pte = pgtable_entry_kernel(va);
+    if (!pte) return KP_MAPPING_UNKNOWN;
+    uint64_t desc = *pte;
+    uint64_t pa = pgtable_phys_kernel(va);
+    return kp_mapping_classify(desc, pa == expected_pa && pa != 0);
+}
+
+static void log_axion_mapping_counts(const char *pool, const char *alias,
+                                    const struct kp_mapping_counts *c)
+{
+    log_boot("Axion pool audit %s %s: pages=%u blocks=%u cont=%u writable=%u executable=%u wx=%u user=%u unknown=%u\n",
+             pool, alias, c->pages, c->blocks, c->contiguous, c->writable,
+             c->executable, c->wx, c->user, c->unknown);
+}
+
+static void audit_axion_pool(const char *name, uint64_t start, uint64_t end)
+{
+    struct kp_mapping_counts image = {0}, direct = {0};
+    unsigned int paired_wx = 0, unknown_pairs = 0;
+    if (page_shift != 12 || !has_vmalloc_area() || end <= start ||
+        (start & (page_size - 1)) || (end & (page_size - 1))) {
+        log_boot("Axion pool audit %s: unsupported geometry\n", name);
+        return;
+    }
+    for (uint64_t va = start; va < end; va += page_size) {
+        uint64_t pa = kp_kimg_to_phys(va);
+        unsigned int a = audit_axion_mapping(va, pa);
+        unsigned int b = audit_axion_mapping(phys_to_virt(pa), pa);
+        kp_mapping_count(&image, a);
+        kp_mapping_count(&direct, b);
+        if (!(a & KP_MAPPING_VALID) || !(b & KP_MAPPING_VALID)) unknown_pairs++;
+        if (kp_mapping_pair_wx(a, b)) paired_wx++;
+    }
+    log_axion_mapping_counts(name, "image", &image);
+    log_axion_mapping_counts(name, "direct", &direct);
+    log_boot("Axion pool audit %s pair: wx=%u unknown=%u (leaf audit only)\n",
+             name, paired_wx, unknown_pairs);
+}
+
+/* The strict Axion map path reserves the entire allocation with
+ * memblock_mark_nomap() BEFORE paging_init(), trapping on failure.
+ * Confirm the expected hole in the current 39-bit direct map. An invalid
+ * nonzero descriptor is not proof of absence. Other aliases and EL2
+ * permissions remain outside this experimental backend's guarantee. */
+static int axion_kpm_pool_ready;
+
+int kp_axion_pool_required(void)
+{
+    return kver == 0x70400 && setup_header &&
+           (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP);
+}
+
+int kp_axion_pool_ready(void)
+{
+    return axion_kpm_pool_ready;
+}
+
+static int axion_direct_hole(uint64_t pa)
+{
+    uint64_t va = phys_to_virt(pa);
+    if (va_bits != 39 || page_shift != 12 || page_level != 3 ||
+        va < 0xffffff8000000000ull || va >= 0xffffffc000000000ull ||
+        (va & 4095))
+        return 0;
+    uint64_t table = pgd_va;
+    for (int level = 1; level <= 3; level++) {
+        unsigned int shift = 12 + (3 - level) * 9;
+        uint64_t entry = *(const volatile uint64_t *)(table + ((va >> shift) & 511) * 8);
+        if (!entry) return 1;
+        if ((entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE || level == 3) return 0;
+        uint64_t table_pa = entry & 0x0000fffffffff000ull;
+        if (!table_pa || table_pa == pa) return 0;
+        table = phys_to_virt(table_pa);
+        if (table < 0xffffff8000000000ull || table >= 0xffffffc000000000ull)
+            return 0;
+    }
+    return 0;
+}
+
+static int axion_reserved_range_valid(uint64_t base, unsigned int pages,
+                                      unsigned int first, unsigned int count,
+                                      enum kp_image_prot prot)
+{
+    if (!kp_axion_pool_required() || page_shift != 12 || va_bits != 39 ||
+        page_level != 3 || !has_vmalloc_area() ||
+        (base & 4095) || !pages || !count || first >= pages ||
+        count > pages - first || !pgd_pa ||
+        pgtable_phys_kernel(pgd_va) != pgd_pa ||
+        (prot != KP_IMAGE_R_NX && prot != KP_IMAGE_RW_NX && prot != KP_IMAGE_RX))
+        return 0;
+    for (unsigned int n = first; n < first + count; n++) {
+        uint64_t va = base + (uint64_t)n * 4096;
+        uint64_t pa = kp_kimg_to_phys(va);
+        uint64_t *entry = pgtable_entry_kernel(va);
+        if (!entry || (*entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE ||
+            (*entry & (PTE_CONT | PTE_USER)) || !(*entry & PTE_UXN) ||
+            pgtable_phys_kernel(va) != pa || !axion_direct_hole(pa))
+            return 0;
+        /* No writable-to-executable transition in one operation. Likewise
+         * execution must already be disabled before permitting writes. */
+        if (prot == KP_IMAGE_RX &&
+            ((*entry & (PTE_RDONLY | PTE_PXN)) != (PTE_RDONLY | PTE_PXN) ||
+             (*entry & PTE_DBM)))
+            return 0;
+        if (prot == KP_IMAGE_RW_NX && !(*entry & PTE_PXN)) return 0;
+    }
+    return 1;
+}
+
+static int axion_reserved_protect(uint64_t base, unsigned int pages,
+                                   unsigned int first, unsigned int count,
+                                   enum kp_image_prot prot)
+{
+    if (!axion_reserved_range_valid(base, pages, first, count, prot))
+        return -1;
+    uint64_t start = base + (uint64_t)first * 4096;
+    uint64_t end = start + (uint64_t)count * 4096;
+    for (uint64_t va = start; va < end; va += 4096) {
+        uint64_t *entry = pgtable_entry_kernel(va);
+        uint64_t value = (*entry | PTE_RDONLY | PTE_PXN | PTE_UXN) & ~PTE_DBM;
+        if (prot == KP_IMAGE_RW_NX) value = (value | PTE_DBM) & ~PTE_RDONLY;
+        if (prot == KP_IMAGE_RX) value &= ~PTE_PXN;
+        *entry = value;
+    }
+    flush_tlb_kernel_range(start, end);
+    return 0;
+}
+
+int kp_axion_pool_protect(unsigned int first, unsigned int count, enum kp_image_prot prot)
+{
+    if (!axion_kpm_pool_ready || _kp_rox_end - _kp_rox_start != KP_LAYOUT_LIMIT)
+        return -1;
+    return axion_reserved_protect(_kp_rox_start, KP_EXTENT_PAGES, first, count, prot);
+}
+
+int kp_axion_hook_protect(unsigned int slot, enum kp_image_prot prot)
+{
+    if (_kp_hook_end - _kp_hook_start != KP_HOOK_SLOT_POOL_BYTES ||
+        slot >= KP_HOOK_SLOT_COUNT)
+        return -1;
+    return axion_reserved_protect(_kp_hook_start, KP_HOOK_SLOT_COUNT * 2,
+                                   KP_HOOK_SLOT_COUNT + slot, 1, prot);
+}
+
 static void prot_myself()
 {
     uint64_t *kpte = pgtable_entry_kernel(kernel_stext_va);
@@ -454,17 +627,38 @@ static void prot_myself()
     }
     flush_tlb_kernel_range(_kp_extra_start, align_extra_end);
 
-    // rwx for hook
+    /* Preserve legacy targets. For the exact gated Axion experiment,
+     * remove the two unused alignment gaps from executable memory. */
+    if (kver == 0x70400 && setup_header &&
+        (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP)) {
+        if (page_shift != 12 || !has_vmalloc_area()) __builtin_trap();
+        protect_axion_padding(align_text_end, data_start);
+        protect_axion_padding(align_data_end, _kp_extra_start);
+        log_boot("Axion padding protected: %llu pages; executable pools remain unqualified\n",
+                 (unsigned long long)((data_start - align_text_end +
+                    _kp_extra_start - align_data_end) / page_size));
+    }
+
     _kp_hook_start = (uint64_t)align_extra_end;
     _kp_hook_end = _kp_hook_start + HOOK_ALLOC_SIZE;
     log_boot("Hook: %llx, %llx\n", _kp_hook_start, _kp_hook_end);
 
-    for (uint64_t i = _kp_hook_start; i < _kp_hook_end; i += page_size) {
-        uint64_t *pte = pgtable_entry_kernel(i);
-        *pte = (*pte | PTE_DBM | PTE_SHARED) & ~PTE_PXN & ~PTE_RDONLY & ~PTE_GP;
+    if (kp_axion_pool_required()) {
+        if (HOOK_ALLOC_SIZE != KP_HOOK_SLOT_POOL_BYTES) __builtin_trap();
+        protect_axion_padding(_kp_hook_start, _kp_hook_end);
+        if (axion_reserved_protect(_kp_hook_start, KP_HOOK_SLOT_COUNT * 2,
+                                   0, KP_HOOK_SLOT_COUNT, KP_IMAGE_RW_NX) ||
+            hook_mem_add_split(_kp_hook_start, HOOK_ALLOC_SIZE))
+            __builtin_trap();
+        log_boot("Axion hook split: 128 RW/NX metadata pages, 128 RO/NX code pages (experimental)\n");
+    } else {
+        for (uint64_t i = _kp_hook_start; i < _kp_hook_end; i += page_size) {
+            uint64_t *pte = pgtable_entry_kernel(i);
+            *pte = (*pte | PTE_DBM | PTE_SHARED) & ~PTE_PXN & ~PTE_RDONLY & ~PTE_GP;
+        }
+        flush_tlb_kernel_range(_kp_hook_start, _kp_hook_end);
+        hook_mem_add(_kp_hook_start, HOOK_ALLOC_SIZE);
     }
-    flush_tlb_kernel_range(_kp_hook_start, _kp_hook_end);
-    hook_mem_add(_kp_hook_start, HOOK_ALLOC_SIZE);
 
     // rw memory
     _kp_rw_start = _kp_hook_end;
@@ -481,26 +675,35 @@ static void prot_myself()
     flush_tlb_kernel_range(_kp_rw_start, _kp_rw_end);
     kp_rw_mem = tlsf_create_with_pool((void *)_kp_rw_start, MEMORY_RW_SIZE);
 
-    // rox memory
-    kp_rox_mem = tlsf_malloc(kp_rw_mem, tlsf_size());
-    tlsf_create(kp_rox_mem);
-
+    // Module image pool. Legacy targets keep their existing allocator.
     _kp_rox_start = _kp_rw_end;
     _kp_rox_end = _kp_rox_start + MEMORY_ROX_SIZE;
     log_boot("ROX: %llx, %llx\n", _kp_rox_start, _kp_rox_end);
 
-    tlsf_add_pool(kp_rox_mem, (void *)_kp_rox_start, MEMORY_ROX_SIZE);
-
-    for (uint64_t i = _kp_rox_start; i < _kp_rox_end; i += page_size) {
-        uint64_t *pte = pgtable_entry_kernel(i);
-        *pte = (*pte | PTE_SHARED) & ~PTE_PXN & ~PTE_GP;
-        // todo: tlsf malloc block_split will write to alloced memory
-        // if (has_vmalloc_area()) {
-        // *pte |= PTE_RDONLY;
-        // *pte &= ~PTE_DBM;
-        // }
+    if (kp_axion_pool_required()) {
+        /* No TLSF headers inside executable pages on this target.
+         * Establish idle RO/NX even if later alias validation fails. */
+        protect_axion_padding(_kp_rox_start, _kp_rox_end);
+        axion_kpm_pool_ready = _kp_rox_end - _kp_rox_start == KP_LAYOUT_LIMIT &&
+            axion_reserved_range_valid(_kp_rox_start, KP_EXTENT_PAGES, 0, KP_EXTENT_PAGES, KP_IMAGE_R_NX);
+        log_boot("Axion KPM idle pool RO/NX; reserved mapping backend ready=%d (experimental)\n",
+                 axion_kpm_pool_ready);
+    } else {
+        kp_rox_mem = tlsf_malloc(kp_rw_mem, tlsf_size());
+        tlsf_create(kp_rox_mem);
+        tlsf_add_pool(kp_rox_mem, (void *)_kp_rox_start, MEMORY_ROX_SIZE);
+        for (uint64_t i = _kp_rox_start; i < _kp_rox_end; i += page_size) {
+            uint64_t *pte = pgtable_entry_kernel(i);
+            *pte = (*pte | PTE_SHARED) & ~PTE_PXN & ~PTE_GP;
+        }
+        flush_tlb_kernel_range(_kp_rox_start, _kp_rox_end);
     }
-    flush_tlb_kernel_range(_kp_rox_start, _kp_rox_end);
+
+    if (kver == 0x70400 && setup_header &&
+        (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP)) {
+        audit_axion_pool("hook", _kp_hook_start, _kp_hook_end);
+        audit_axion_pool("kpm", _kp_rox_start, _kp_rox_end);
+    }
 
     // add to vmalloc area
     void (*vm_area_add_early)(struct vm_struct *vm) =
@@ -717,7 +920,7 @@ static int start_init(uint64_t kimage_voff, uint64_t linear_voff)
 void symbol_init();
 int patch();
 
-int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_voff, uint64_t linear_voff)
+void __attribute__((section(".start.text"), noreturn)) __noinline start(uint64_t kimage_voff, uint64_t linear_voff, const uint64_t *return_frame)
 {
     int rc = 0;
     // raw stash for post-mortem debugging: no vsnprintf available yet here
@@ -725,7 +928,7 @@ int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_vof
     ((uint64_t *)boot_log)[1] = kimage_voff;
     ((uint64_t *)boot_log)[2] = linear_voff;
     rc = start_init(kimage_voff, linear_voff);
-    if (rc) return rc;
+    if (rc) __builtin_trap();
     prot_myself();
     // restore the map anchor (the sacrificed tcp_init_sock & friends) as
     // soon as KP's regions are up; the tail return below never executes
@@ -735,35 +938,6 @@ int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_vof
     predata_init();
     symbol_init();
     rc = patch();
-    // Return to the kernel's paging_init caller directly, restoring
-    // _paging_init's callee-saved registers from its frame: [our x29] = its
-    // x29 (P); its saved x19-x28 at P+16..P+88; the caller's frame pointer
-    // at [P]; the kernel's return address at P+8; the caller's sp at
-    // P+0x280 (frame 0x290 with x29 = sp + 0x10 — the same layout on the
-    // scratch and legacy _paging_init paths, since it is the same compiled
-    // function entered via blr in both cases).  x29 must be restored from
-    // [P], exactly like _paging_init's own epilogue (ldp x29, x30,
-    // [sp, #16]) — returning with x29 = P instead of the caller's FP hangs
-    // the 4.9 device kernel in setup_arch's post-paging_init code.  This
-    // bypasses _paging_init's epilogue, which lives in the RESTORED map
-    // anchor: with the map section (~0xf10, scratch machinery included)
-    // larger than the carved hole, the epilogue position can land
-    // mid-function inside e.g. do_tcp_getsockopt, and executing those
-    // restored native bytes kills 5.10 GKI before the console is up
-    // (verified in QEMU).  The historical 4.9 tail-return boot loop was
-    // confounded with the scratch path running on 4.x.
-    __asm__ volatile(
-        "ldr x10, [x29]\n"
-        "ldp x19, x20, [x10, #16]\n"
-        "ldp x21, x22, [x10, #32]\n"
-        "ldp x23, x24, [x10, #48]\n"
-        "ldp x25, x26, [x10, #64]\n"
-        "ldp x27, x28, [x10, #80]\n"
-        "ldr x29, [x10]\n"
-        "ldr x30, [x10, #8]\n"
-        "add sp, x10, #0x280\n"
-        "ret\n"
-        : : : "x10", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
-              "x27", "x28", "x29", "x30", "memory");
-    __builtin_unreachable();
+    /* The explicit assembly frame survives independently of C stack layout. */
+    kp_return_to_kernel(return_frame);
 }

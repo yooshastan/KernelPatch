@@ -69,7 +69,8 @@ typedef struct
 #endif
 
 #ifndef __ASSEMBLY__
-typedef int (*start_f)(uint64_t kimage_voffset, uint64_t linear_voffset);
+typedef void (*start_f)(uint64_t kimage_voffset, uint64_t linear_voffset, const uint64_t *return_frame);
+extern void __attribute__((noreturn)) kp_return_to_kernel(const uint64_t *return_frame);
 extern void _start_kernel();
 extern void _paging_init();
 extern void _link_base();
