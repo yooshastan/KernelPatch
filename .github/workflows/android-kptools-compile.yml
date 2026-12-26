@@ -1,0 +1,39 @@
+name: Android kptools compilation check
+on:
+  push:
+    branches: [compatibility/android-kptools-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Generate shared headers
+        run: TARGET_COMPILE=placeholder make -C kernel hdr
+      - name: Set up upstream Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26b
+      - name: Compile native tool (no distribution)
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cmake -S tools -B "$RUNNER_TEMP/kptools-android" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DANDROID_PLATFORM=android-33 -DANDROID_ABI=arm64-v8a
+          cmake --build "$RUNNER_TEMP/kptools-android" --parallel 2
+      - name: Verify Android binary format
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/kptools-android/kptools"
+          readelf -h "$binary" | tee "$RUNNER_TEMP/elf-header.txt"
+          grep -q 'AArch64' "$RUNNER_TEMP/elf-header.txt"
+          readelf -l "$binary" | grep -F '/system/bin/linker64'
+          sha256sum "$binary"
+          echo 'Compile-only check. No patched image, runtime execution, APK, or binary publication.' >> "$GITHUB_STEP_SUMMARY"
