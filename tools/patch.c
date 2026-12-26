@@ -645,6 +645,14 @@ static bool axion29_verified_target(kallsym_t *info, char *img, int len)
         0xf7,0x42,0x79,0x5d,0x7c,0xea,0x4c,0xd5,
         0xcd,0x6e,0xeb,0xfd,0x86,0x12,0x03,0x55
     };
+    /* Original 2026-11-26 beta: independently matched executable and
+     * early-init regions, symbol offsets, BTF ABI and image geometry. */
+    static const BYTE expected_beta[32] = {
+        0xa0,0x49,0x65,0x80,0x1e,0xcc,0x94,0x5b,
+        0x6f,0x5e,0x69,0x6d,0xf9,0xbf,0xad,0x33,
+        0x60,0x42,0x33,0xd6,0x04,0x48,0x7c,0x6a,
+        0x72,0xeb,0x89,0x12,0x77,0x2b,0xda,0x35
+    };
     if (len != 45033984 || !info->has_place_relative || info->is_be ||
         is_be() || info->version.major != 7 || info->version.minor != 4 ||
         info->version.patch != 0) return false;
@@ -653,7 +661,8 @@ static bool axion29_verified_target(kallsym_t *info, char *img, int len)
     sha256_init(&ctx);
     sha256_update(&ctx, (const BYTE *)img, len);
     sha256_final(&ctx, hash);
-    if (memcmp(hash, expected, sizeof(hash)) ||
+    if ((memcmp(hash, expected, sizeof(hash)) &&
+         memcmp(hash, expected_beta, sizeof(hash))) ||
         inspect_reservation_abi(info, img, len) != KP_BTF_MODERN) return false;
     static const struct { const char *name; int offset; } symbols[] = {
         {"__memblock_reserve", 0x00498884},
