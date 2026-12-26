@@ -39,6 +39,12 @@ jobs:
           /tmp/test_memblock_abi
       - name: Test virtual W+X acceptance auditor
         run: python3 -m unittest discover -s tools -p test_audit_wx_logs.py -v
+      - name: Test external KPM extent bookkeeping
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Ikernel/include tools/test_kpm_extent.c -o /tmp/test_kpm_extent
+          /tmp/test_kpm_extent
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ikernel/include tools/test_kpm_extent.c -o /tmp/test_kpm_extent_sanitized
+          /tmp/test_kpm_extent_sanitized
       - name: Install upstream bare-metal ARM GNU toolchain
         run: |
           ARCHIVE=arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
