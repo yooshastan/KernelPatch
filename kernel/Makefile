@@ -130,6 +130,10 @@ $(X86_OBJDIR)/%.o: %.S
 	@mkdir -p $(dir $@)
 	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -o $@ $<
 
+# The freestanding hook allocator must not call libgcc outline atomics.
+# Keep acquire/release operations inline on ARM64; leave x86 flags untouched.
+base/hmem.o: CFLAGS += -mno-outline-atomics
+
 base/setup.o: ../version
 x86/setup.x86.o: ../version
 
