@@ -21,6 +21,7 @@
 #include "hmem.h"
 #include "setup.h"
 #include "symbol_lookup_scan.h"
+#include <arm64_pool_audit.h>
 
 #define bits(n, high, low) (((n) << (63u - (high))) >> (63u - (high) + (low)))
 #define align_floor(x, align) ((uint64_t)(x) & ~((uint64_t)(align) - 1))
@@ -418,6 +419,49 @@ static void protect_axion_padding(uint64_t start, uint64_t end)
     flush_tlb_kernel_range(start, end);
 }
 
+/* Read-only diagnostic for the exact experimental Axion target. Do not
+ * change mappings, split blocks or treat missing aliases as permission proof. */
+static unsigned int audit_axion_mapping(uint64_t va, uint64_t expected_pa)
+{
+    uint64_t *pte = pgtable_entry_kernel(va);
+    if (!pte) return KP_MAPPING_UNKNOWN;
+    uint64_t desc = *pte;
+    uint64_t pa = pgtable_phys_kernel(va);
+    return kp_mapping_classify(desc, pa == expected_pa && pa != 0);
+}
+
+static void log_axion_mapping_counts(const char *pool, const char *alias,
+                                    const struct kp_mapping_counts *c)
+{
+    log_boot("Axion pool audit %s %s: pages=%u blocks=%u cont=%u writable=%u executable=%u wx=%u user=%u unknown=%u\n",
+             pool, alias, c->pages, c->blocks, c->contiguous, c->writable,
+             c->executable, c->wx, c->user, c->unknown);
+}
+
+static void audit_axion_pool(const char *name, uint64_t start, uint64_t end)
+{
+    struct kp_mapping_counts image = {0}, direct = {0};
+    unsigned int paired_wx = 0, unknown_pairs = 0;
+    if (page_shift != 12 || !has_vmalloc_area() || end <= start ||
+        (start & (page_size - 1)) || (end & (page_size - 1))) {
+        log_boot("Axion pool audit %s: unsupported geometry\n", name);
+        return;
+    }
+    for (uint64_t va = start; va < end; va += page_size) {
+        uint64_t pa = kp_kimg_to_phys(va);
+        unsigned int a = audit_axion_mapping(va, pa);
+        unsigned int b = audit_axion_mapping(phys_to_virt(pa), pa);
+        kp_mapping_count(&image, a);
+        kp_mapping_count(&direct, b);
+        if (!(a & KP_MAPPING_VALID) || !(b & KP_MAPPING_VALID)) unknown_pairs++;
+        if (kp_mapping_pair_wx(a, b)) paired_wx++;
+    }
+    log_axion_mapping_counts(name, "image", &image);
+    log_axion_mapping_counts(name, "direct", &direct);
+    log_boot("Axion pool audit %s pair: wx=%u unknown=%u (leaf audit only)\n",
+             name, paired_wx, unknown_pairs);
+}
+
 static void prot_myself()
 {
     uint64_t *kpte = pgtable_entry_kernel(kernel_stext_va);
@@ -535,6 +579,12 @@ static void prot_myself()
         // }
     }
     flush_tlb_kernel_range(_kp_rox_start, _kp_rox_end);
+
+    if (kver == 0x70400 && setup_header &&
+        (setup_header->config_flags & CONFIG_FLAG_AXION29_MAP)) {
+        audit_axion_pool("hook", _kp_hook_start, _kp_hook_end);
+        audit_axion_pool("kpm", _kp_rox_start, _kp_rox_end);
+    }
 
     // add to vmalloc area
     void (*vm_area_add_early)(struct vm_struct *vm) =
