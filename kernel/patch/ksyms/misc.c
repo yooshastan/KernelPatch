@@ -12,6 +12,9 @@
 #include <linux/sched.h>
 #include <linux/cred.h>
 #include <linux/sched/task.h>
+#include <linux/errno.h>
+
+#include <baselib.h>
 
 #ifndef INIT_USE_KALLSYMS_LOOKUP_NAME
 int _ksym_local_strcmp(const char *s1, const char *s2)
@@ -46,6 +49,7 @@ struct cred *kfunc_def(prepare_kernel_cred)(struct task_struct *) = 0;
 int kfunc_def(change_create_files_as)(struct cred *, struct inode *) = 0;
 int kfunc_def(set_security_override)(struct cred *, u32) = 0;
 int kfunc_def(set_security_override_from_ctx)(struct cred *, const char *) = 0;
+int kfunc_def(security_kernel_act_as)(struct cred *, u32) = 0;
 int kfunc_def(set_create_files_as)(struct cred *, struct inode *) = 0;
 int kfunc_def(cred_fscmp)(const struct cred *, const struct cred *) = 0;
 void kfunc_def(cred_init)(void) = 0;
@@ -71,6 +75,7 @@ void _linux_kernel_cred_sym_match(const char *name, unsigned long addr)
     // kfunc_match(change_create_files_as, name, addr);
     kfunc_match(set_security_override, name, addr);
     kfunc_match(set_security_override_from_ctx, name, addr);
+    kfunc_match(security_kernel_act_as, name, addr);
     // kfunc_match(set_create_files_as, name, addr);
     // kfunc_match(cred_fscmp, name, addr);
     // kfunc_match(cred_init, name, addr);
@@ -874,6 +879,33 @@ static int _linux_misc_symbol_init(void *data, const char *name, struct module *
     return 0;
 }
 
+// Linux 7.4 compatibility: the kernel's cred security-override helpers
+// set_security_override() and set_security_override_from_ctx() have been
+// removed, so their kallsyms lookups return NULL. cred.h invokes them through
+// an unguarded kfunc_direct_call, so `su -Z <scontext>` branched to NULL and
+// panicked (instruction abort at PC=0) the instant apd was launched at
+// post-fs-data. Rebuild the two helpers from primitives that still resolve:
+// security_secctx_to_secid() (context string -> secid) and
+// security_kernel_act_as() (apply the secid to the cred) -- exactly what the
+// removed helpers did internally. Installed as the kfunc fallback below, so
+// every existing call site keeps working unchanged.
+static int kp_set_security_override(struct cred *new, u32 secid)
+{
+    if (kfunc(security_kernel_act_as)) return kfunc(security_kernel_act_as)(new, secid);
+    return -ENOSYS;
+}
+
+static int kp_set_security_override_from_ctx(struct cred *new, const char *secctx)
+{
+    u32 secid = 0;
+    int rc;
+    if (!secctx || !secctx[0]) return 0;
+    if (!kfunc(security_secctx_to_secid)) return -ENOSYS;
+    rc = kfunc(security_secctx_to_secid)(secctx, lib_strlen(secctx), &secid);
+    if (rc) return rc;
+    return kp_set_security_override(new, secid);
+}
+
 void linux_misc_symbol_init()
 {
 #ifdef INIT_USE_KALLSYMS_LOOKUP_NAME
@@ -881,4 +913,15 @@ void linux_misc_symbol_init()
 #else
     kallsyms_on_each_symbol(_linux_misc_symbol_init, 0);
 #endif
+
+    // Linux 7.4: when the kernel no longer exports the cred override helpers,
+    // install the reconstructed versions so cred.h's direct calls don't hit
+    // NULL. Order matters: the _from_ctx helper leans on set_security_override.
+    int had_sso = !!kfunc(set_security_override);
+    int had_ssoc = !!kfunc(set_security_override_from_ctx);
+    int has_actas = !!kfunc(security_kernel_act_as);
+    if (!kfunc(set_security_override)) kfunc(set_security_override) = kp_set_security_override;
+    if (!kfunc(set_security_override_from_ctx))
+        kfunc(set_security_override_from_ctx) = kp_set_security_override_from_ctx;
+    logkfi("sec-override 7.4 compat: kernel sso=%d ssoc=%d act_as=%d\n", had_sso, had_ssoc, has_actas);
 }
