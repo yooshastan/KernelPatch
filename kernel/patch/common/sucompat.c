@@ -369,6 +369,17 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
                 logkfi("redirect verify: orig='%s' slot=%llx reads='%s' vlen=%ld sp=%llx\n",
                        filename, (unsigned long long)nowfp, verify, vlen, (unsigned long long)sp);
             }
+            // --- redirect fix attempt (temporary): on 7.4 the arg0 rewrite above
+            // is not honored -- execve dereferences the ORIGINAL filename pointer
+            // (confirmed: it runs /system/bin/su and ENOENTs). So also overwrite
+            // the original filename string in place at ufilename. apd_path (14B
+            // incl NUL) fits inside both legacy_su_path and current_su_path (15B).
+            {
+                long icp = compat_copy_to_user(ufilename, apd_path, sizeof(apd_path));
+                char iv[48] = { 0 };
+                long ivl = compat_strncpy_from_user(iv, ufilename, sizeof(iv) - 1);
+                logkfi("inplace fix: icp=%ld orig_now='%s' ivl=%ld\n", icp, iv, ivl);
+            }
         }
 #endif // ANDROID
     }
