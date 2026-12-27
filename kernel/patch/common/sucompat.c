@@ -267,17 +267,15 @@ const char *su_get_path()
 }
 KP_EXPORT_SYMBOL(su_get_path);
 
-// returns the uid (>= 0) when an su-path exec was redirected, or -1 otherwise.
-// (return type is probed by before_execve/after_execve; temporary diagnostic.)
-static long handle_before_execve(char **__user u_filename_p, char **__user uargv, void *udata)
+static void handle_before_execve(char **__user u_filename_p, char **__user uargv, void *udata)
 {
     uid_t uid = current_uid();
-    if (!is_su_allow_uid(uid) && !is_trusted_manager_uid(uid)) return -1;
+    if (!is_su_allow_uid(uid) && !is_trusted_manager_uid(uid)) return;
 
     char __user *ufilename = *u_filename_p;
     char filename[SU_PATH_MAX_LEN];
     int flen = compat_strncpy_from_user(filename, ufilename, sizeof(filename));
-    if (flen <= 0) return -1;
+    if (flen <= 0) return;
 
 #ifdef ANDROID
     // Match the configured su path (default /system/bin/kp) and the legacy
@@ -289,7 +287,7 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
             void handle_supercmd(char **__user u_filename_p, char **__user uargv);
             handle_supercmd(u_filename_p, uargv);
         }
-        return -1;
+        return;
     }
 #else
     if (strcmp(filename, current_su_path)) {
@@ -297,7 +295,7 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
             void handle_supercmd(char **__user u_filename_p, char **__user uargv);
             handle_supercmd(u_filename_p, uargv);
         }
-        return -1;
+        return;
     }
 #endif
     {
@@ -307,7 +305,7 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
             strncpy(profile.scontext, all_allow_sctx, sizeof(profile.scontext) - 1);
             profile.scontext[sizeof(profile.scontext) - 1] = '\0';
         } else if (su_allow_uid_profile(0, uid, &profile)) {
-            return -1;
+            return;
         }
 
         uid_t to_uid = profile.to_uid;
@@ -342,6 +340,16 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
                 *u_filename_p = (char *)sp;
             }
 
+            /* Linux 7.x: execve does not honor the arg0 pointer rewrite above
+             * (it dereferences the original filename pointer), so also overwrite
+             * the filename string in place at ufilename. apd_path (14B incl NUL)
+             * fits inside the su paths (/system/bin/su, /system/bin/kp; 15B).
+             * Guard on the original length so a shorter configured su path can
+             * never cause a write past the original string. */
+            if ((int)sizeof(apd_path) <= flen + 1) {
+                compat_copy_to_user(ufilename, apd_path, sizeof(apd_path));
+            }
+
             // argv
             int argv_cplen = 0;
             if (strcmp(legacy_su_path, filename)) {
@@ -360,30 +368,9 @@ static long handle_before_execve(char **__user u_filename_p, char **__user uargv
                 }
             }
             logkfi("call apd uid: %d, to_uid: %d, sctx: %s, cplen: %d, %d\n", uid, to_uid, sctx, cplen, argv_cplen);
-            // --- redirect probe (temporary): read back the exec target the kernel
-            // hands to execve, to confirm the apd redirect actually takes on 7.4.
-            {
-                char __user *nowfp = *u_filename_p;
-                char verify[48] = { 0 };
-                long vlen = compat_strncpy_from_user(verify, nowfp, sizeof(verify) - 1);
-                logkfi("redirect verify: orig='%s' slot=%llx reads='%s' vlen=%ld sp=%llx\n",
-                       filename, (unsigned long long)nowfp, verify, vlen, (unsigned long long)sp);
-            }
-            // --- redirect fix attempt (temporary): on 7.4 the arg0 rewrite above
-            // is not honored -- execve dereferences the ORIGINAL filename pointer
-            // (confirmed: it runs /system/bin/su and ENOENTs). So also overwrite
-            // the original filename string in place at ufilename. apd_path (14B
-            // incl NUL) fits inside both legacy_su_path and current_su_path (15B).
-            {
-                long icp = compat_copy_to_user(ufilename, apd_path, sizeof(apd_path));
-                char iv[48] = { 0 };
-                long ivl = compat_strncpy_from_user(iv, ufilename, sizeof(iv) - 1);
-                logkfi("inplace fix: icp=%ld orig_now='%s' ivl=%ld\n", icp, iv, ivl);
-            }
         }
 #endif // ANDROID
     }
-    return uid;
 }
 
 // https://elixir.bootlin.com/linux/v6.1/source/fs/exec.c#L2107
@@ -399,21 +386,7 @@ static void before_execve(hook_fargs3_t *args, void *udata)
 {
     void *arg0p = syscall_argn_p(args, 0);
     void *arg1p = syscall_argn_p(args, 1);
-    long r = handle_before_execve((char **)arg0p, (char **)arg1p, udata);
-    // --- redirect probe (temporary): tag an su-redirect so after_execve can
-    // report whether the exec returned (ENOENT => rewrite ignored, ran the
-    // original su path) or never returned (success => apd was exec'd).
-    args->local.data0 = (r >= 0) ? 1 : 0;
-    args->local.data1 = (uint64_t)r;
-}
-
-// --- redirect probe (temporary)
-static void after_execve(hook_fargs3_t *args, void *udata)
-{
-    if (args->local.data0 == 1) {
-        logkfi("execve after: su-redirect returned uid: %lld ret: %lld (ret<0 => ran orig su path)\n",
-               (long long)args->local.data1, (long long)args->ret);
-    }
+    handle_before_execve((char **)arg0p, (char **)arg1p, udata);
 }
 
 // https://elixir.bootlin.com/linux/v6.1/source/fs/exec.c#L2114
@@ -430,7 +403,7 @@ __maybe_unused static void before_execveat(hook_fargs5_t *args, void *udata)
 {
     void *arg1p = syscall_argn_p(args, 1);
     void *arg2p = syscall_argn_p(args, 2);
-    (void)handle_before_execve((char **)arg1p, (char **)arg2p, udata);
+    handle_before_execve((char **)arg1p, (char **)arg2p, udata);
 }
 
 // https://elixir.bootlin.com/linux/v6.1/source/fs/stat.c#L431
@@ -625,7 +598,7 @@ int su_compat_init()
 
     // if (!enable) return;
 
-    rc = hook_syscalln_gated(__NR_execve, 3, before_execve, after_execve, (void *)0);
+    rc = hook_syscalln_gated(__NR_execve, 3, before_execve, 0, (void *)0);
     log_boot("hook __NR_execve rc: %d\n", rc);
 
     /* Android init may execute commands through execveat().  Keep the
