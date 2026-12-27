@@ -8,6 +8,7 @@
 #include <symbol.h>
 #include <common.h>
 #include <stdarg.h>
+#include <baselib.h>
 
 // lib/dump_stack.c
 void kfunc_def(dump_stack_lvl)(const char *log_lvl) = 0;
@@ -280,4 +281,19 @@ void linux_libs_symbol_init(const char *name, unsigned long addr)
 #else
     kallsyms_on_each_symbol(_linux_libs_symbol_init, 0);
 #endif
+
+    // Linux 7.4 compatibility: the kernel's legacy string-copy helpers are
+    // being retired in favour of strscpy and may be absent from kallsyms on
+    // newer kernels. When a symbol does not resolve, its kfunc pointer stays
+    // 0 and any call through it branches to NULL -- e.g. on Axion 2.9
+    // (android17, 7.4) `strncpy` is unresolved, so the `su -Z <scontext>`
+    // path in handle_supercmd() panicked (NULL PC) the instant apd was
+    // launched at post-fs-data. Fall back to KernelPatch's own, always
+    // compiled-in lib_* implementations. Each guard is a no-op on kernels
+    // that still export the symbol, so behaviour there is unchanged.
+    if (!kfunc(strncpy)) kfunc(strncpy) = lib_strncpy;
+    if (!kfunc(strlcpy)) kfunc(strlcpy) = lib_strlcpy;
+    if (!kfunc(strcpy)) kfunc(strcpy) = lib_strcpy;
+    if (!kfunc(strcat)) kfunc(strcat) = lib_strcat;
+    if (!kfunc(strncat)) kfunc(strncat) = lib_strncat;
 }
