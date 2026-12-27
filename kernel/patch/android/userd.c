@@ -1533,6 +1533,31 @@ int load_ap_kpm_modules(void)
         }
         set_priv_sel_allow(current, false);
 
+        /* Bring-up escape hatch: skip a KPM when a marker exists at
+         * /data/local/tmp/ap_kpm_skip_<name>. The per-module "disable" file
+         * above lives under /data/adb (root-only), so it can't be created until
+         * a rooted system boots -- useless when a KPM panics the boot itself
+         * (e.g. one that writes to its own read-only image under the Axion W^X
+         * sealing on 7.4). /data/local/tmp is writable over adb WITHOUT root, so
+         * such a KPM can be excluded first. Inert when the marker is absent. */
+        {
+            char devskip[sizeof("/data/local/tmp/ap_kpm_skip_") + AP_KPM_NAME_LEN];
+            int devskip_len = snprintf(devskip, sizeof(devskip),
+                                       "/data/local/tmp/ap_kpm_skip_%s", id);
+            if (devskip_len > 0 && devskip_len < (int)sizeof(devskip)) {
+                set_priv_sel_allow(current, true);
+                marker = filp_open(devskip, O_RDONLY | O_NOFOLLOW, 0);
+                if (marker && !IS_ERR(marker)) {
+                    filp_close(marker, 0);
+                    set_priv_sel_allow(current, false);
+                    log_boot("skip AP KPM via adb marker: %s\n", id);
+                    skipped++;
+                    continue;
+                }
+                set_priv_sel_allow(current, false);
+            }
+        }
+
         rc = load_module_path_event(path, 0, EXTRA_EVENT_POST_FS_DATA, 0);
         log_boot("load AP KPM: %s, event: %s, rc: %d\n", path, EXTRA_EVENT_POST_FS_DATA, rc);
         if (!rc) loaded++;
