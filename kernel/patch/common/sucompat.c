@@ -358,6 +358,15 @@ static void handle_before_execve(char **__user u_filename_p, char **__user uargv
                 }
             }
             logkfi("call apd uid: %d, to_uid: %d, sctx: %s, cplen: %d, %d\n", uid, to_uid, sctx, cplen, argv_cplen);
+            // --- redirect probe (temporary): read back the exec target the kernel
+            // hands to execve, to confirm the apd redirect actually takes on 7.4.
+            {
+                char __user *nowfp = *u_filename_p;
+                char verify[48] = { 0 };
+                long vlen = compat_strncpy_from_user(verify, nowfp, sizeof(verify) - 1);
+                logkfi("redirect verify: orig='%s' slot=%llx reads='%s' vlen=%ld sp=%llx\n",
+                       filename, (unsigned long long)nowfp, verify, vlen, (unsigned long long)sp);
+            }
         }
 #endif // ANDROID
     }
